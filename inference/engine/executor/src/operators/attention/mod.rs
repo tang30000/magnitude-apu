@@ -1185,6 +1185,20 @@ pub(super) fn binding(
         .transpose()?;
     // The dense entries alone round keys and read an index-list source,
     // and such rows are stored dense whatever the policy (`history_codec`).
+    let sandwich = history == KvCodec::SandwichInt4
+        && matches!(
+            &attention.fresh().rows,
+            HistoryRows::Own(RowProducer::Projected(rows)) if rows.domain == TokenDomain::Token
+        )
+        && selection.is_none()
+        && picked.is_none()
+        && absorbed.is_none()
+        && !shape.key_rounding.rounds()
+        && !shape.form.rotary_adjacent
+        && !shape.form.rotary_trailing
+        && !shape.form.output_rotary
+        && !shape.form.stored_key()
+        && shape.widths.width == ampome_apu_sandwich::HEAD_DIM as u64;
     let history = history_codec(attention, history, activation)?;
     if (shape.key_rounding.rounds() || shape.widths.picks > 0)
         && history.encoding() != HistoryEncoding::Dense
@@ -1241,6 +1255,7 @@ pub(super) fn binding(
             })
             .transpose()?,
         picked,
+        sandwich,
     })
 }
 

@@ -835,7 +835,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 return Behind::Chain { chunks };
             }
         }
-        if !self.execution.policy().limits().flights().pipelines() {
+        if !self.execution.policy().limits().flights().pipelines()
+            || self.target_store.has_sandwich_domain()
+        {
             return Behind::Nothing;
         }
         // Every slot's successor is of one kind: all decode continuations, or
@@ -853,7 +855,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         ) {
             return Behind::Continuation { operations };
         }
-        if self.chain_capacity() > std::num::NonZeroUsize::MIN {
+        if self.chain_capacity() > std::num::NonZeroUsize::MIN
+            || self.target_store.has_sandwich_domain()
+        {
             return Behind::Nothing;
         }
         operations

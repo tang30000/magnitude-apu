@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ampome-apu-sandwich = { path = "../ampome-apu-sandwich" }
 libc = "0.2"
 magnitude-artifacts = { path = "../artifacts" }
 magnitude-batching = { path = "../batching" }

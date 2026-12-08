@@ -13,6 +13,7 @@ pub(crate) mod native_state;
 pub(crate) mod native_target;
 pub(crate) mod native_target_graph;
 pub(crate) mod native_vision;
+pub(crate) mod sandwich;
 mod submission;
 
 pub use graph::GraphError;

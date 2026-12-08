@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ampome-apu-sandwich = { path = "../ampome-apu-sandwich" }
 magnitude-family-contracts = { path = "../families/contracts" }
 # The KV codecs' geometry, which the kernels define (`constants`).
 magnitude-kernels = { path = "../kernels" }

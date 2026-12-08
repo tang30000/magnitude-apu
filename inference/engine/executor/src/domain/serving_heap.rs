@@ -700,6 +700,20 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         wake: crate::CompletionWake,
         slot_wake: crate::CompletionWake,
     ) -> Result<Followed, DomainError> {
+        if self.target_store.has_sandwich_domain()
+            && self.state_slabs.spare_held() > 0
+            && self.requests.is_empty()
+        {
+            let _ = self.close_group();
+            if let Some(mut unchained) = self.unchained(bindings) {
+                let yielded = self.yield_state(&mut unchained)?;
+                if yielded.returned > 0 {
+                    self.memory
+                        .borrow()
+                        .settled_read_after(self.resources.ledgers(), false);
+                }
+            }
+        }
         let Some(bank) = self.family.expert_bank() else {
             return Ok(Followed::Holds);
         };

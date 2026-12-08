@@ -4,9 +4,16 @@
 //! with its own components, placement geometry (pages, slabs and span limit),
 //! free space and per-row references.
 
-use crate::{ComponentDescriptor, Error, HistoryGeometry, HistoryPages, LayerRef, LayoutError, history_pages};
+use crate::{
+    ComponentDescriptor, Error, HistoryGeometry, HistoryPages, LayerRef, LayoutError, SLAB_ROW_TILE,
+    history_pages,
+};
 use seismic::{Element, SlabRegion};
 use std::collections::BTreeSet;
+
+/// Default GPU-pinned attention sink rows and local window rows for Double-Sandwich KV cache.
+pub const DEFAULT_SANDWICH_SINK: usize = 4;
+pub const DEFAULT_SANDWICH_LOCAL: usize = 256;
 
 /// A stored history domain of one store: its index among the store's stored
 /// domains, in plan order. Shared domains hold no storage and have no index.
@@ -21,6 +28,10 @@ pub enum HistoryDomainKind {
     /// One row per token, but a history references only its last `rows`
     /// accepted rows plus its tentative rows.
     Window { rows: usize },
+    /// One row per token, keeping `[0..sink)` pinned on GPU and sliding
+    /// `[sink..)` in page-aligned quanta into CPU INT4 middle memory while
+    /// retaining at least the most recent `local` tokens on GPU.
+    Sandwich { sink: usize, local: usize },
     /// One row per `rate` tokens: block `b`'s row is written by the advance
     /// whose rows reach position `(b + 1) rate`, and a history at position
     /// `p` references blocks `[0, p / rate)`.
@@ -40,6 +51,16 @@ impl HistoryDomainKind {
                 .checked_add(max_advance)
                 .ok_or(LayoutError::ArithmeticOverflow("window row limit"))?
                 .min(context)),
+            Self::Sandwich { sink, local } => {
+                // Keep: `sink` rows on Page 0, up to `local + SLAB_ROW_TILE - 1`
+                // un-evicted local rows, plus `max_advance` tentative rows.
+                let gpu_bound = sink
+                    .checked_add(local)
+                    .and_then(|v| v.checked_add(SLAB_ROW_TILE))
+                    .and_then(|v| v.checked_add(max_advance))
+                    .ok_or(LayoutError::ArithmeticOverflow("sandwich row limit"))?;
+                Ok(gpu_bound.min(context))
+            }
             Self::Shared { .. } => Ok(0),
             Self::Block { rate } => Ok(context / rate),
         }
@@ -52,6 +73,7 @@ impl HistoryDomainKind {
         match self {
             Self::Token => Ok(position),
             Self::Window { rows } => Ok(rows.min(position)),
+            Self::Sandwich { sink, local } => Ok(position.min(sink + local + SLAB_ROW_TILE)),
             Self::Shared { .. } => Ok(0),
             Self::Block { rate } => Ok(position / rate),
         }
@@ -64,7 +86,9 @@ impl HistoryDomainKind {
             Self::Block { rate } => {
                 count / rate + usize::from(position % rate >= rate - count % rate)
             }
-            Self::Token | Self::Window { .. } | Self::Shared { .. } => count,
+            Self::Token | Self::Window { .. } | Self::Sandwich { .. } | Self::Shared { .. } => {
+                count
+            }
         }
     }
 
@@ -74,7 +98,9 @@ impl HistoryDomainKind {
     pub fn most_advance_rows(self, count: usize) -> usize {
         match self {
             Self::Block { rate } => count.div_ceil(rate),
-            Self::Token | Self::Window { .. } | Self::Shared { .. } => count,
+            Self::Token | Self::Window { .. } | Self::Sandwich { .. } | Self::Shared { .. } => {
+                count
+            }
         }
     }
 
@@ -84,15 +110,21 @@ impl HistoryDomainKind {
     pub fn visible_from(self, position: usize) -> usize {
         match self {
             Self::Window { rows } => (position + 1).saturating_sub(rows),
-            Self::Token | Self::Block { .. } | Self::Shared { .. } => 0,
+            Self::Token | Self::Sandwich { .. } | Self::Block { .. } | Self::Shared { .. } => 0,
         }
     }
 
-    /// The first logical position a history at `position` still references:
-    /// 0 for Token and Block, `position - n` for Window(n).
+    /// The first logical position a history at `position` still references on GPU:
+    /// 0 for Token and Block, `position - n` for Window(n), and page-aligned
+    /// local start past `sink` for Sandwich.
     pub(crate) fn retained_from(self, position: usize) -> usize {
         match self {
             Self::Window { rows } => position.saturating_sub(rows),
+            Self::Sandwich { sink, local } => {
+                let evictable = position.saturating_sub(local);
+                let aligned = (evictable / SLAB_ROW_TILE) * SLAB_ROW_TILE;
+                if aligned > sink { aligned } else { 0 }
+            }
             Self::Token | Self::Block { .. } | Self::Shared { .. } => 0,
         }
     }
@@ -106,6 +138,11 @@ pub enum HistoryDomainLayout {
     },
     Window {
         rows: usize,
+        components: Vec<ComponentDescriptor>,
+    },
+    Sandwich {
+        sink: usize,
+        local: usize,
         components: Vec<ComponentDescriptor>,
     },
     Block {
@@ -125,6 +162,10 @@ impl HistoryDomainLayout {
         match self {
             Self::Token { .. } => HistoryDomainKind::Token,
             Self::Window { rows, .. } => HistoryDomainKind::Window { rows: *rows },
+            Self::Sandwich { sink, local, .. } => HistoryDomainKind::Sandwich {
+                sink: *sink,
+                local: *local,
+            },
             Self::Block { rate, .. } => HistoryDomainKind::Block { rate: *rate },
             Self::Shared { source, .. } => HistoryDomainKind::Shared { source: *source },
         }
@@ -135,6 +176,7 @@ impl HistoryDomainLayout {
         match self {
             Self::Token { components }
             | Self::Window { components, .. }
+            | Self::Sandwich { components, .. }
             | Self::Block { components, .. } => components,
             Self::Shared { .. } => &[],
         }
@@ -160,8 +202,22 @@ impl HistoryDomainLayout {
         context: usize,
         max_advance: usize,
     ) -> Result<HistoryPages, Error> {
+        let row_limit = match self.kind() {
+            HistoryDomainKind::Sandwich { .. } => {
+                // Steady-state GPU reservation uses `self.kind().row_limit(...)` in
+                // `window_reservation_rows`, while an uncommitted multi-chunk
+                // `OwnedChainAdvance` (up to 16 launches) holds tentative BF16 rows on
+                // GPU until chain commit trims them to CPU INT4.
+                self.kind()
+                    .row_limit(context, max_advance)?
+                    .saturating_add(max_advance.saturating_mul(16))
+                    .saturating_add(SLAB_ROW_TILE)
+                    .min(context)
+            }
+            kind => kind.row_limit(context, max_advance)?,
+        };
         Ok(history_pages(
-            self.kind().row_limit(context, max_advance)?,
+            row_limit,
             prepared_appended_rows(self.kind(), self.components(), domains, max_advance),
         ))
     }
@@ -259,14 +315,24 @@ pub(crate) fn window_reservation_rows(
     context: usize,
     max_advance: usize,
 ) -> Result<Option<usize>, Error> {
-    if !matches!(kind, HistoryDomainKind::Window { .. }) {
-        return Ok(None);
+    match kind {
+        HistoryDomainKind::Window { .. } => {
+            let limit = kind.row_limit(context, max_advance)?;
+            let rows = crate::layout::window_pages(page_rows, limit)
+                .checked_mul(page_rows)
+                .ok_or(LayoutError::ArithmeticOverflow("window reservation rows"))?;
+            Ok(Some(rows))
+        }
+        HistoryDomainKind::Sandwich { .. } => {
+            let limit = kind.row_limit(context, max_advance)?;
+            // +1 page accounts for the GPU-pinned Page 0 holding Sink rows `[0..sink)`.
+            let rows = (crate::layout::window_pages(page_rows, limit) + 1)
+                .checked_mul(page_rows)
+                .ok_or(LayoutError::ArithmeticOverflow("sandwich reservation rows"))?;
+            Ok(Some(rows))
+        }
+        _ => Ok(None),
     }
-    let limit = kind.row_limit(context, max_advance)?;
-    let rows = crate::layout::window_pages(page_rows, limit)
-        .checked_mul(page_rows)
-        .ok_or(LayoutError::ArithmeticOverflow("window reservation rows"))?;
-    Ok(Some(rows))
 }
 
 /// Incremental slab bytes demanded by a single sequence running a prompt chain
@@ -298,8 +364,10 @@ pub fn chained_window_state_bytes(
         .filter(|domain| !domain.components().is_empty())
         .try_fold(0u64, |total, domain| {
             let kind = domain.kind();
-            let HistoryDomainKind::Window { rows: window } = kind else {
-                return Ok(total);
+            let window = match kind {
+                HistoryDomainKind::Window { rows: window } => window,
+                HistoryDomainKind::Sandwich { sink, local } => sink + local + SLAB_ROW_TILE,
+                _ => return Ok(total),
             };
             let page_rows = domain.pages(domains, context, max_advance)?.page_rows;
             let base_rows =
@@ -535,11 +603,13 @@ pub(crate) fn validate_domains(
             }
             HistoryDomainLayout::Token { components }
             | HistoryDomainLayout::Window { components, .. }
+            | HistoryDomainLayout::Sandwich { components, .. }
             | HistoryDomainLayout::Block { components, .. } => {
                 if components.is_empty() {
                     return Err(LayoutError::EmptyHistoryDomain.into());
                 }
                 if kind == (HistoryDomainKind::Window { rows: 0 })
+                    || matches!(kind, HistoryDomainKind::Sandwich { local: 0, .. })
                     || kind == (HistoryDomainKind::Block { rate: 0 })
                 {
                     return Err(LayoutError::ZeroWindow.into());

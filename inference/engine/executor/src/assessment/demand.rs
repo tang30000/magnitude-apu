@@ -236,6 +236,7 @@ fn history_read(
         let window = match domain {
             HistoryDomainLayout::Token { .. } => None,
             HistoryDomainLayout::Window { rows, .. } => Some(usize_bytes(*rows)?),
+            HistoryDomainLayout::Sandwich { sink, local, .. } => Some(usize_bytes(sink + local)?),
             HistoryDomainLayout::Block { .. } => continue,
             HistoryDomainLayout::Shared { source, layers } => {
                 if layers.contains(&layer) {

@@ -4218,7 +4218,7 @@ impl Read {
     /// `layout`'s ladder, a measured layout's ([`HISTORY_LAYOUTS`]).
     fn ladder(&self, layout: KvCodec) -> &Ladder {
         match layout {
-            KvCodec::Dense => &self.dense,
+            KvCodec::Dense | KvCodec::SandwichInt4 => &self.dense,
             KvCodec::AffineK8V4 => &self.affine,
             KvCodec::RotatedK4V4 => unreachable!("no step reads a layout no entry reads"),
         }
@@ -4227,7 +4227,7 @@ impl Read {
     /// [`Self::ladder`], to read into.
     fn ladder_mut(&mut self, layout: KvCodec) -> &mut Ladder {
         match layout {
-            KvCodec::Dense => &mut self.dense,
+            KvCodec::Dense | KvCodec::SandwichInt4 => &mut self.dense,
             KvCodec::AffineK8V4 => &mut self.affine,
             KvCodec::RotatedK4V4 => unreachable!("no step reads a layout no entry reads"),
         }

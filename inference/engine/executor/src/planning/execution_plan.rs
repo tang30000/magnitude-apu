@@ -4470,6 +4470,11 @@ impl ExecutionPlanner {
         if path == ExecutionPath::Native && codec == KvCodec::RotatedK4V4 {
             return Err(PlanError::Unsupported("native rotated K4/V4 KV codec"));
         }
+        if codec == KvCodec::SandwichInt4 && backend != BackendName::Cuda {
+            return Err(PlanError::Unsupported(
+                "sandwich-int4 KV codec requires CUDA backend",
+            ));
+        }
         if selection.head != method.drafts() {
             return Err(PlanError::Topology("method and head selection disagree"));
         }

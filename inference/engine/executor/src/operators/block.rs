@@ -117,6 +117,8 @@ pub(crate) struct HistoryPorts {
     pub indexer: Option<IndexerHistoryPorts>,
     /// An index-list source's planes and tables.
     pub picked: Option<PickedPorts>,
+    /// Double-Sandwich CPU/GPU hybrid attention ports, if enabled for this layer.
+    pub sandwich: Option<crate::operators::attention::graph::SandwichAttentionPorts>,
 }
 
 /// A block's recurrent bank: its components, consecutive in the store's
@@ -795,6 +797,7 @@ impl BlockSublayers<'_> {
                         .transpose()?,
                     picked: self.picked(operator, segments)?,
                     controls: self.controls(),
+                    sandwich_cap: geometry.context_limit.max(1),
                 })?;
                 (
                     MixerTopology::Attention(topology),
@@ -1186,6 +1189,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                             read,
                             indexer: ports.indexer,
                             picked: ports.picked,
+                            sandwich: ports.sandwich,
                         }),
                         bank: None,
                     },

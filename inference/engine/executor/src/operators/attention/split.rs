@@ -55,6 +55,8 @@ pub(crate) struct AttentionSite<'a> {
     pub picked: Option<PickedBlock<'a>>,
     /// How the graph takes its launch's controls.
     pub controls: ControlSource,
+    /// Context token capacity bound for `ampome-apu-sandwich` prefill staging (`CAP`).
+    pub sandwich_cap: u64,
 }
 
 /// A selected read's indexer at one graph class: its static axes and its
@@ -444,6 +446,7 @@ pub(crate) struct AttentionBlock<D = Dim> {
     pub(in crate::operators::attention) absorbed: Option<AbsorbedQuery<D>>,
     selection: Option<SelectedRead<D>>,
     picked: Option<PickedSource<D>>,
+    pub(crate) sandwich_cap: D,
 }
 
 impl<D: Clone> AttentionBlock<D> {
@@ -656,6 +659,7 @@ impl<D> Numbers<D> for AttentionBlock<D> {
                 PickedSource::Reused { plane } => PickedSource::Reused { plane: plane.map(&mut *f) },
                 PickedSource::Indexed(source) => PickedSource::Indexed(source.map(&mut *f)),
             }),
+            sandwich_cap: f(self.sandwich_cap),
         }
     }
 }
@@ -721,6 +725,7 @@ pub(crate) fn split(
         }),
         selection: selected.map(|(numbers, _)| numbers),
         picked: picked.map(|(numbers, _)| numbers),
+        sandwich_cap: site.sandwich_cap.max(1),
     };
     Ok((topology, numbers))
 }

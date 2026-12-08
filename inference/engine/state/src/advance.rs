@@ -3,9 +3,10 @@
 #![allow(clippy::result_large_err)]
 
 use super::{
-    append_ranges, install_commit, ranges_from, BankHandle, Claims, Codec, ComponentDescriptor,
-    ComponentRole, Error, HistoryDomainId, HistoryValue, KvCodec, LayerRef, LayoutError,
-    PlaneBuffer, SequenceState, StateStore, StoreCopy, Tail, VectorKind,
+    append_ranges, install_commit, ranges_from, split_ranges, BankHandle, Claims, Codec,
+    ComponentDescriptor, ComponentRole, Error, HistoryDomainId, HistoryDomainKind, HistoryValue,
+    KvCodec, LayerRef, LayoutError, PlaneBuffer, SequenceState, StateStore, StoreCopy, Tail,
+    VectorKind,
 };
 use seismic::Tensor;
 use std::{cell::Cell, rc::Rc};
@@ -238,8 +239,9 @@ impl OwnedCodecAdvance {
             .iter()
             .flat_map(|domain| domain.components.iter().cloned())
             .collect::<Vec<_>>();
-        let source_codec = identify_codec(&source_components)?;
-        let destination_codec = identify_codec(&destination_components)?;
+        let source_codec = identify_codec_domains(source_domains, &source_components)?;
+        let destination_codec =
+            identify_codec_domains(destination_domains, &destination_components)?;
         if source_codec == destination_codec {
             return Err(Error::Request(
                 "codec conversion requires distinct codecs".into(),
@@ -343,6 +345,19 @@ impl OwnedCodecAdvance {
         destination.snapshot.tape = source.snapshot.tape;
         destination
     }
+}
+
+fn identify_codec_domains(
+    domains: &[super::HistoryDomain],
+    components: &[ComponentDescriptor],
+) -> Result<KvCodec, Error> {
+    if domains
+        .iter()
+        .any(|d| matches!(d.kind, HistoryDomainKind::Sandwich { .. }))
+    {
+        return Ok(KvCodec::SandwichInt4);
+    }
+    identify_codec(components)
 }
 
 fn identify_codec(components: &[ComponentDescriptor]) -> Result<KvCodec, Error> {
@@ -642,6 +657,12 @@ impl OwnedStateAdvance {
     pub fn span_count(&self) -> usize {
         self.state.span_count()
     }
+    pub fn sandwich_seq_id(&self, domain: HistoryDomainId) -> Option<u64> {
+        self.state.sandwich_seq_id(domain)
+    }
+    pub fn sandwich_middle_len(&self, domain: HistoryDomainId, layer: usize) -> usize {
+        self.state.sandwich_middle_len(domain, layer)
+    }
 
     pub fn bindings(&self) -> OwnedAdvanceBindings<'_> {
         OwnedAdvanceBindings {
@@ -727,7 +748,7 @@ impl OwnedStateAdvance {
             return Err(Error::from("a chain follows an advance whose rows all commit"));
         }
         Ok(Link {
-            predecessor: self.predecessor()?,
+            predecessor: self.predecessor_with_trim(false)?,
             count,
             reads: self.following.clone(),
             writes: None,
@@ -757,10 +778,17 @@ impl OwnedStateAdvance {
     /// with acceptable rows has none: what it commits is decided only when
     /// it is reconciled.
     pub(super) fn predecessor(&self) -> Result<Predecessor<'_>, Error> {
+        self.predecessor_with_trim(true)
+    }
+
+    pub(super) fn predecessor_with_trim(
+        &self,
+        trim_sandwich: bool,
+    ) -> Result<Predecessor<'_>, Error> {
         if self.acceptable != self.committed {
             return Err(Error::from("a successor follows an advance whose commit is decided by its reconciliation"));
         }
-        Ok(Predecessor::of(
+        Ok(Predecessor::of_with_trim(
             &self.state.snapshot.store,
             self.state.snapshot.position,
             self.committed,
@@ -768,13 +796,24 @@ impl OwnedStateAdvance {
             self.following.index(),
             &self.history,
             &self.recurrent,
+            trim_sandwich,
             self.state
                 .snapshot
                 .domains
                 .iter()
                 .zip(&self.claims)
                 .map(|(domain, claims)| {
-                    (domain.start, domain.claims.ranges(), claims, domain.claims.id)
+                    (
+                        domain.start,
+                        domain.claims.ranges(),
+                        domain
+                            .sink_claims
+                            .as_ref()
+                            .map_or_else(Vec::new, Claims::ranges),
+                        domain.sandwich.clone(),
+                        claims,
+                        domain.claims.id,
+                    )
                 }),
         ))
     }
@@ -787,6 +826,10 @@ struct DomainPredecessor {
     start: usize,
     /// Rows of the history once the predecessor commits.
     ranges: Vec<(usize, usize)>,
+    /// Pinned GPU sink rows (`[0..sink)`) for Sandwich domains once committed.
+    sink_ranges: Vec<(usize, usize)>,
+    /// Sandwich sequence handle inherited from the predecessor.
+    sandwich: Option<ampome_apu_sandwich::SandwichSequenceHandle>,
     /// A reference of the successor's own on the predecessor's rows past
     /// its committed rows, in logical order.
     front: Claims,
@@ -852,9 +895,15 @@ impl<'a> Predecessor<'a> {
             .map(|(store_domain, domain)| {
                 let retained = store_domain.history_start(end, floor).max(domain.start);
                 let ranges = ranges_from(&domain.claims.ranges(), domain.start, retained);
+                let sink_ranges = domain
+                    .sink_claims
+                    .as_ref()
+                    .map_or_else(Vec::new, Claims::ranges);
                 DomainPredecessor {
                     start: retained,
                     ranges,
+                    sink_ranges,
+                    sandwich: domain.sandwich.clone(),
                     front: Claims::new(&store_domain.arena, Vec::new()),
                     live: domain.claims.id,
                 }
@@ -877,7 +926,7 @@ impl<'a> Predecessor<'a> {
     /// domain's history is its accepted `ranges` (from `start`) followed by
     /// the predecessor's committed rows, less the rows the domain no longer
     /// references at `position + committed` (exactly what committing trims).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn of<'d>(
         store: &'a Rc<StateStore>,
         position: usize,
@@ -886,28 +935,84 @@ impl<'a> Predecessor<'a> {
         bank: usize,
         history: &'a [PlaneBuffer],
         recurrent: &'a Rc<[Tensor]>,
-        domains: impl IntoIterator<Item = (usize, Vec<(usize, usize)>, &'d Claims, u64)>,
+        domains: impl IntoIterator<
+            Item = (
+                usize,
+                Vec<(usize, usize)>,
+                Vec<(usize, usize)>,
+                Option<ampome_apu_sandwich::SandwichSequenceHandle>,
+                &'d Claims,
+                u64,
+            ),
+        >,
+    ) -> Self {
+        Self::of_with_trim(
+            store, position, committed, floor, bank, history, recurrent, true, domains,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn of_with_trim<'d>(
+        store: &'a Rc<StateStore>,
+        position: usize,
+        committed: usize,
+        floor: usize,
+        bank: usize,
+        history: &'a [PlaneBuffer],
+        recurrent: &'a Rc<[Tensor]>,
+        trim_sandwich: bool,
+        domains: impl IntoIterator<
+            Item = (
+                usize,
+                Vec<(usize, usize)>,
+                Vec<(usize, usize)>,
+                Option<ampome_apu_sandwich::SandwichSequenceHandle>,
+                &'d Claims,
+                u64,
+            ),
+        >,
     ) -> Self {
         let end = position + committed;
         let domains = store
             .domains
             .iter()
             .zip(domains)
-            .map(|(store_domain, (start, mut ranges, claims, live))| {
-                // A reference of its own on every row, the committed rows'
-                // dropped again with `kept`.
-                let mut kept = claims.clone();
-                let front = kept.split_off(store_domain.kind.advance_rows(position, committed));
-                append_ranges(&mut ranges, kept.ranges(), store_domain.slab_rows);
-                let retained = store_domain.history_start(end, floor).max(start);
-                let ranges = ranges_from(&ranges, start, retained);
-                DomainPredecessor {
-                    start: retained,
-                    ranges,
-                    front,
-                    live,
-                }
-            })
+            .map(
+                |(store_domain, (mut start, mut ranges, mut sink_ranges, sandwich, claims, live))| {
+                    // A reference of its own on every row, the committed rows'
+                    // dropped again with `kept`.
+                    let mut kept = claims.clone();
+                    let front = kept.split_off(store_domain.kind.advance_rows(position, committed));
+                    append_ranges(&mut ranges, kept.ranges(), store_domain.slab_rows);
+                    if let HistoryDomainKind::Sandwich { sink, .. } = store_domain.kind {
+                        if sink_ranges.is_empty() && start == 0 {
+                            let total_rows: usize = ranges.iter().map(|&(_, c)| c).sum();
+                            if total_rows >= sink {
+                                let (head, tail) = split_ranges(&ranges, sink);
+                                sink_ranges = head;
+                                ranges = tail;
+                                start = sink;
+                            }
+                        }
+                    }
+                    let retained = if !trim_sandwich
+                        && matches!(store_domain.kind, HistoryDomainKind::Sandwich { .. })
+                    {
+                        start
+                    } else {
+                        store_domain.history_start(end, floor).max(start)
+                    };
+                    let ranges = ranges_from(&ranges, start, retained);
+                    DomainPredecessor {
+                        start: retained,
+                        ranges,
+                        sink_ranges,
+                        sandwich,
+                        front,
+                        live,
+                    }
+                },
+            )
             .collect();
         Self {
             store,
@@ -1064,6 +1169,10 @@ struct DomainSuccessor {
     start: usize,
     /// Rows of the history once the predecessor commits.
     ranges: Vec<(usize, usize)>,
+    /// Pinned GPU sink rows `[0..sink)` for Sandwich domains once committed.
+    sink_ranges: Vec<(usize, usize)>,
+    /// Sandwich sequence handle inherited from the predecessor.
+    sandwich: Option<ampome_apu_sandwich::SandwichSequenceHandle>,
     /// This successor's tentative rows (inherited front rows plus newly
     /// reserved rows), in logical order.
     claims: Claims,
@@ -1133,6 +1242,8 @@ impl OwnedSuccessorAdvance {
                 DomainSuccessor {
                     start: domain.start,
                     ranges: domain.ranges,
+                    sink_ranges: domain.sink_ranges,
+                    sandwich: domain.sandwich,
                     claims,
                     live: domain.live,
                 }
@@ -1165,7 +1276,11 @@ impl OwnedSuccessorAdvance {
     }
 
     pub(super) fn predecessor(&self) -> Predecessor<'_> {
-        Predecessor::of(
+        self.predecessor_with_trim(true)
+    }
+
+    pub(super) fn predecessor_with_trim(&self, trim_sandwich: bool) -> Predecessor<'_> {
+        Predecessor::of_with_trim(
             &self.store,
             self.position,
             self.committed,
@@ -1173,9 +1288,17 @@ impl OwnedSuccessorAdvance {
             self.following.index(),
             &self.history,
             &self.recurrent,
-            self.domains
-                .iter()
-                .map(|domain| (domain.start, domain.ranges.clone(), &domain.claims, domain.live)),
+            trim_sandwich,
+            self.domains.iter().map(|domain| {
+                (
+                    domain.start,
+                    domain.ranges.clone(),
+                    domain.sink_ranges.clone(),
+                    domain.sandwich.clone(),
+                    &domain.claims,
+                    domain.live,
+                )
+            }),
         )
     }
 
@@ -1194,7 +1317,10 @@ impl OwnedSuccessorAdvance {
     /// The rows the successor reads in a domain once its predecessor
     /// commits, from position [`OwnedSuccessorAdvance::history_start`].
     pub fn history_ranges(&self, domain: HistoryDomainId) -> Vec<(usize, usize)> {
-        self.domains[domain.0].ranges.clone()
+        let d = &self.domains[domain.0];
+        let mut ranges = d.sink_ranges.clone();
+        ranges.extend_from_slice(&d.ranges);
+        ranges
     }
     pub fn domain_ranges(&self) -> Vec<Vec<(usize, usize)>> {
         self.domains.iter().map(|domain| domain.ranges.clone()).collect()
@@ -1204,16 +1330,34 @@ impl OwnedSuccessorAdvance {
     }
     pub fn visible_ranges(&self, domain: HistoryDomainId, from: usize) -> Vec<(usize, usize)> {
         let domain = &self.domains[domain.0];
-        ranges_from(&domain.ranges, domain.start, from)
+        let mut ranges = Vec::new();
+        let sink_count: usize = domain.sink_ranges.iter().map(|&(_, c)| c).sum();
+        if sink_count > 0 && from < sink_count {
+            ranges.extend(ranges_from(&domain.sink_ranges, 0, from));
+        }
+        ranges.extend(ranges_from(&domain.ranges, domain.start, from));
+        ranges
     }
     pub fn domain_span_count(&self, domain: HistoryDomainId) -> usize {
-        self.domains[domain.0].ranges.len()
+        let d = &self.domains[domain.0];
+        d.sink_ranges.len() + d.ranges.len()
     }
     pub fn span_count(&self) -> usize {
         self.domains
             .iter()
-            .map(|domain| domain.ranges.len())
+            .map(|domain| domain.sink_ranges.len() + domain.ranges.len())
             .max()
+            .unwrap_or(0)
+    }
+    pub fn sandwich_seq_id(&self, domain: HistoryDomainId) -> Option<u64> {
+        self.domains
+            .get(domain.0)
+            .and_then(|d| d.sandwich.as_ref().map(|h| h.seq_id()))
+    }
+    pub fn sandwich_middle_len(&self, domain: HistoryDomainId, layer: usize) -> usize {
+        self.domains
+            .get(domain.0)
+            .and_then(|d| d.sandwich.as_ref().map(|h| h.middle_len(layer)))
             .unwrap_or(0)
     }
 
@@ -1304,7 +1448,7 @@ impl OwnedChainedAdvance {
 
     fn link(&self, count: usize) -> Link<'_> {
         Link {
-            predecessor: self.advance.predecessor(),
+            predecessor: self.advance.predecessor_with_trim(false),
             count,
             reads: self.advance.following.clone(),
             writes: Some(self.reads.clone()),
@@ -1522,6 +1666,22 @@ impl TentativeAdvance {
             Self::Accepted(advance) => advance.span_count(),
             Self::Successor(advance) => advance.span_count(),
             Self::Chained(chunk) => chunk.advance.span_count(),
+        }
+    }
+
+    pub fn sandwich_seq_id(&self, domain: HistoryDomainId) -> Option<u64> {
+        match self {
+            Self::Accepted(advance) => advance.sandwich_seq_id(domain),
+            Self::Successor(advance) => advance.sandwich_seq_id(domain),
+            Self::Chained(chunk) => chunk.advance.sandwich_seq_id(domain),
+        }
+    }
+
+    pub fn sandwich_middle_len(&self, domain: HistoryDomainId, layer: usize) -> usize {
+        match self {
+            Self::Accepted(advance) => advance.sandwich_middle_len(domain, layer),
+            Self::Successor(advance) => advance.sandwich_middle_len(domain, layer),
+            Self::Chained(chunk) => chunk.advance.sandwich_middle_len(domain, layer),
         }
     }
 

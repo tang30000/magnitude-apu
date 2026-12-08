@@ -332,6 +332,22 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // which a group of its holder's that is not its queued chunk
         // (lowered at other rows than the chain planned) runs.
         self.conclude_chain()?;
+        if self.target_store.has_sandwich_domain()
+            && self.state_slabs.spare_held() > 0
+            && !operations
+                .iter()
+                .any(|op| matches!(op, Operation::Forward { kind: WorkKind::Prefill, .. }))
+        {
+            let _ = self.close_group();
+            if let Some(mut unchained) = self.unchained(bindings) {
+                let yielded = self.yield_state(&mut unchained)?;
+                if yielded.returned > 0 {
+                    self.memory
+                        .borrow()
+                        .settled_read_after(self.resources.ledgers(), false);
+                }
+            }
+        }
         // Bind any optional component (drafter head or vision projector) that
         // this group needs BEFORE opening `group_class` or growing state, so
         // transient component import staging (`head_upload_peak_bytes` /
@@ -2266,6 +2282,11 @@ impl StateSlabs {
     /// what releasing their empty slabs frees.
     pub(super) fn spare_owed(&self) -> u64 {
         self.spare.owed()
+    }
+
+    /// Spare slab bytes currently held beyond committed reservation room.
+    pub(super) fn spare_held(&self) -> u64 {
+        self.spare.held()
     }
 
     /// Settle with `backed`, the slab bytes the stores hold now in the

@@ -1676,6 +1676,7 @@ impl<'d> DraftSplit<'d> {
             selection: None,
             picked: None,
             controls: crate::programs::graph::draft::ControlSource::Uploaded,
+            sandwich_cap: 1,
         }
     }
 

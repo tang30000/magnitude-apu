@@ -2123,9 +2123,14 @@ impl ResourcePlanner {
                     .map_err(|error| format!("the state recurrent pool's blocks: {error:?}"))
             })
             .transpose()?;
-        // A checkpoint's window rows: `n` per Window(n) domain.
+        // A checkpoint's window rows: `n` per Window(n) or Sandwich domain.
         let checkpoint_window_bytes = history_domains()
-            .filter(|domain| matches!(domain.kind(), HistoryDomainKind::Window { .. }))
+            .filter(|domain| {
+                matches!(
+                    domain.kind(),
+                    HistoryDomainKind::Window { .. } | HistoryDomainKind::Sandwich { .. }
+                )
+            })
             .try_fold(0u64, |total, domain| {
                 let rows = domain
                     .kind()
@@ -2473,10 +2478,12 @@ impl ResourcePlanner {
         if places <= 1 {
             return Ok(0);
         }
-        let has_window = target_history
-            .iter()
-            .chain(head_history)
-            .any(|domain| matches!(domain.kind(), HistoryDomainKind::Window { .. }));
+        let has_window = target_history.iter().chain(head_history).any(|domain| {
+            matches!(
+                domain.kind(),
+                HistoryDomainKind::Window { .. } | HistoryDomainKind::Sandwich { .. }
+            )
+        });
         if !has_window {
             return Ok(0);
         }
@@ -2702,7 +2709,7 @@ impl HistoryRows {
         let kind = layout.kind();
         Ok(match kind {
             HistoryDomainKind::Token => self.token,
-            HistoryDomainKind::Window { .. } => {
+            HistoryDomainKind::Window { .. } | HistoryDomainKind::Sandwich { .. } => {
                 let row_bytes = layout.row_bytes().map_err(|error| error.to_string())?;
                 usize::try_from(self.domain_bytes / row_bytes.max(1))
                     .unwrap_or(usize::MAX)
@@ -3917,7 +3924,9 @@ pub(super) fn history_row_bytes(domains: &[HistoryDomainLayout]) -> Result<u64, 
             let bytes = match domain.kind() {
                 HistoryDomainKind::Token => row_bytes,
                 HistoryDomainKind::Block { rate } => row_bytes.div_ceil(rate as u64),
-                HistoryDomainKind::Window { .. } | HistoryDomainKind::Shared { .. } => 0,
+                HistoryDomainKind::Window { .. }
+                | HistoryDomainKind::Sandwich { .. }
+                | HistoryDomainKind::Shared { .. } => 0,
             };
             total
                 .checked_add(bytes)

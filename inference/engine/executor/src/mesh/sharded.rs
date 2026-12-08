@@ -6179,6 +6179,7 @@ impl ShardedRank {
                         selection: None,
                         picked: None,
                         controls: ControlSource::Bound,
+                        sandwich_cap: 1,
                     })
                     .map_err(|e: GraphError| format!("block {block_idx} attention split: {e}"))?;
 

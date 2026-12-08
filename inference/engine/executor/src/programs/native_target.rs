@@ -20,7 +20,10 @@ use super::{
 use crate::device_table::{SelectedRead, SubmittedRead};
 use crate::host_tables::HostTableError;
 use crate::stored_table::{NoticeStep, StepRows, StoredTable};
-use crate::operators::attention::graph::{AttentionReadControls, IndexerHistoryPorts};
+use crate::operators::attention::graph::{
+    AttentionReadControls, IndexerHistoryPorts, SandwichAttentionPorts,
+};
+use super::sandwich::{SandwichDecodeJob, SandwichRuntime};
 use crate::operators::attention::pooled::ListPorts;
 use crate::operators::block::{BankPorts, HistoryPorts};
 use crate::operators::streams::ResidualCarry;
@@ -346,8 +349,12 @@ struct StepSubmitter<'p> {
     /// Most recent measured completion wait duration, used to scale the
     /// non-blocking poll budget to a bounded fraction of layer duration.
     last_wait: Option<std::time::Duration>,
+    submitter_id: u64,
+    pending_sandwich: Vec<(std::sync::mpsc::Sender<SandwichDecodeJob>, SandwichDecodeJob)>,
     retained: Vec<Box<dyn std::any::Any + Send>>,
 }
+
+static NEXT_SUBMITTER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A scratch-served chain's release of its load's expert bank beside its
 /// running steps (`ExpertBank::release_running`), taken at each submission
@@ -410,6 +417,8 @@ impl<'p> StepSubmitter<'p> {
             queued_landed: 0,
             landed: Vec::new(),
             last_wait: None,
+            submitter_id: NEXT_SUBMITTER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            pending_sandwich: Vec::new(),
             retained: Vec::new(),
         }
     }
@@ -457,6 +466,10 @@ impl<'p> StepSubmitter<'p> {
     /// `ComputeUse` state, and abandon the stored-table steps of runs never
     /// submitted (whose landed reads drop unsubmitted).
     fn abandon_unsubmitted(self, drained: bool, error: &SubmitError) {
+        for (_, job) in self.pending_sandwich {
+            job.cancelled.store(true, std::sync::atomic::Ordering::Release);
+            let _ = job.timeline.signal(u64::from(job.signal_gen));
+        }
         for (bank, max_gen) in self.decode_reactor_banks {
             let _ = bank.drain_decode_reactor_through(max_gen);
         }
@@ -591,13 +604,11 @@ impl<'p> StepSubmitter<'p> {
         }
         (self.queued_reads, self.queued_landed) = (self.pending_reads.len(), self.pending_landed.len());
         self.queued += 1;
-        if self.pending_unified.is_some() {
-            // Host-gated unified decode flights park the GPU compute stream on
-            // `WAIT_VALUE_32(land_gate >= gen)` until `finish_flush()` commits
-            // `gen` to `DecodeReactor`. Submit immediately so no subsequent
-            // graph (unified or non-unified) can follow it in the same
-            // sequence and block `cuGraphExec*SetParams` before `finish_flush()`
-            // wakes the reactor.
+        if self.pending_unified.is_some() || !self.pending_sandwich.is_empty() {
+            // Host-gated unified decode and Sandwich flights park the GPU compute stream on
+            // `WAIT_VALUE_32` until `submit_sequence_with_unified()` commits work to the
+            // host reactor. Submit immediately so no subsequent graph blocks `cuGraphExec*SetParams`
+            // or queues stale work ahead of the reactor wakeup.
             self.flush()?;
         } else if self.queued == self.schedule.limit() {
             self.flush()?;
@@ -781,8 +792,35 @@ impl<'p> StepSubmitter<'p> {
             self.track_decode_reactor(bank.clone(), gen);
             (bank, gen)
         });
+        let mut sent_sandwich: Vec<(
+            Arc<std::sync::atomic::AtomicBool>,
+            seismic::Timeline<seismic::timeline::Gate>,
+            u32,
+        )> = Vec::with_capacity(self.pending_sandwich.len());
+        for (tx, job) in self.pending_sandwich.drain(..) {
+            let cancelled = job.cancelled.clone();
+            let timeline = job.timeline.clone();
+            let sw_gen = job.signal_gen;
+            if tx.send(job).is_err() {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                let _ = timeline.signal(u64::from(sw_gen));
+                for (prev_cancel, prev_tl, prev_gen) in sent_sandwich {
+                    prev_cancel.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = prev_tl.signal(u64::from(prev_gen));
+                }
+                if let Some((bank, gen)) = unified {
+                    bank.fail_unified_decode_flights(gen, "ampome-sandwich reactor channel disconnected");
+                }
+                return Err(invalid("ampome-sandwich reactor channel disconnected"));
+            }
+            sent_sandwich.push((cancelled, timeline, sw_gen));
+        }
         match sequence.submit() {
             Ok(completion) if completion.has_issue_failure() => {
+                for (cancelled, timeline, sw_gen) in sent_sandwich {
+                    cancelled.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = timeline.signal(u64::from(sw_gen));
+                }
                 if let Some((bank, gen)) = unified {
                     bank.fail_unified_decode_flights(gen, issue_failure_reason);
                 }
@@ -790,6 +828,10 @@ impl<'p> StepSubmitter<'p> {
             }
             Ok(completion) => Ok(Some(completion)),
             Err(err) => {
+                for (cancelled, timeline, sw_gen) in sent_sandwich {
+                    cancelled.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = timeline.signal(u64::from(sw_gen));
+                }
                 if let Some((bank, gen)) = unified {
                     bank.fail_unified_decode_flights(gen, "GPU compute sequence submission failed");
                 }
@@ -990,6 +1032,7 @@ pub struct NativeTargetProgram {
     overlays: Rc<RefCell<BTreeMap<u64, OverlayGraph>>>,
     boundary_copy: Rc<RefCell<Option<OverlayGraph>>>,
     waiter: CompletionWaiter,
+    sandwich: Rc<RefCell<Option<SandwichRuntime>>>,
     trace: TargetTrace,
 }
 
@@ -1492,6 +1535,46 @@ impl RowState<'_> {
     /// controls) and planes in the codec's plane-descriptor order, as the
     /// attention graph's state ports take them. A Shared layer binds its
     /// source layer's planes and its source domain's shared read.
+    fn sandwich_info(
+        &self,
+        layer: LayerRef,
+        batch: &TargetBatchUpload<'_>,
+        window: RowWindow,
+    ) -> Result<
+        Option<(
+            Arc<std::sync::Mutex<ampome_apu_sandwich::SandwichStateStore>>,
+            usize,
+            Vec<Option<u64>>,
+        )>,
+        SubmitError,
+    > {
+        let store = self.0.store();
+        let Some(sw_store) = store.sandwich_store() else {
+            return Ok(None);
+        };
+        let Some(source) = store.history_source(layer) else {
+            return Ok(None);
+        };
+        let Some(layer_idx) = store.sandwich_layer_index(source.domain, source.layer) else {
+            return Ok(None);
+        };
+        let start = window.first as usize;
+        let len = window.rows as usize;
+        let mut row_seq_ids = Vec::with_capacity(len);
+        for offset in 0..len {
+            let r = start + offset;
+            let seq_id = if r < batch.actual_rows {
+                usize::try_from(batch.row_slots[r])
+                    .ok()
+                    .and_then(|slot_idx| self.0.slot(slot_idx))
+                    .and_then(|slot| slot.advance.sandwich_seq_id(source.domain))
+            } else {
+                None
+            };
+            row_seq_ids.push(seq_id);
+        }
+        Ok(Some((Arc::clone(sw_store), layer_idx, row_seq_ids)))
+    }
     fn history(&self, layer: LayerRef) -> Result<(usize, Vec<&Tensor>), SubmitError> {
         let store = self.0.store();
         let missing = || invalid("attention layer has no history in its store");
@@ -1649,8 +1732,20 @@ impl NativeTargetProgram {
             overlays: Rc::new(RefCell::new(BTreeMap::new())),
             boundary_copy: Rc::default(),
             waiter,
+            sandwich: Rc::new(RefCell::new(None)),
             trace: TargetTrace::from_environment(),
         })
+    }
+
+    fn sandwich_runtime(&self) -> Result<std::cell::RefMut<'_, SandwichRuntime>, SubmitError> {
+        let mut slot = self.sandwich.borrow_mut();
+        if slot.is_none() {
+            let runtime = SandwichRuntime::new(&self.device).map_err(invalid)?;
+            *slot = Some(runtime);
+        }
+        Ok(std::cell::RefMut::map(slot, |opt| {
+            opt.as_mut().expect("sandwich runtime initialized")
+        }))
     }
 
     /// The readout over a run's final hidden rows, from batch row
@@ -3990,6 +4085,7 @@ impl NativeTargetProgram {
             }
             // A graph binds its block's history and bank, and their
             // controls.
+            let mut sandwich_prefill_slot: Option<(u64, u64, usize)> = None;
             if let Some(HistoryPorts {
                 planes: ports,
                 coordinates,
@@ -3997,6 +4093,7 @@ impl NativeTargetProgram {
                 read: AttentionReadControls { visible, fresh, history_tiles },
                 indexer,
                 picked,
+                sandwich,
             }) = &graph.state.history
             {
                 // An index-list source (`attention::pooled`) binds its
@@ -4180,6 +4277,158 @@ impl NativeTargetProgram {
                         ));
                     }
                 }
+                if let Some(sandwich_ports) = sandwich {
+                    let Some((sw_store, layer_idx, row_seq_ids)) =
+                        state.sandwich_info(LayerRef::Target(index as u32), batch, run.window)?
+                    else {
+                        return Err(invalid(
+                            "sandwich attention ports on a launch without sandwich state store",
+                        ));
+                    };
+                    let (attn_scale, q_heads, kv_heads) = self
+                        .geometry
+                        .blocks
+                        .get(index)
+                        .and_then(|block| {
+                            block.sublayers.iter().find_map(|sub| match &sub.op {
+                                magnitude_family_contracts::Operator::Attention(a) => {
+                                    Some((a.scale as f32, a.heads as usize, a.kv_heads as usize))
+                                }
+                                _ => None,
+                            })
+                        })
+                        .ok_or_else(|| {
+                            invalid("sandwich attention ports on a block without Attention operator")
+                        })?;
+                    match sandwich_ports {
+                        SandwichAttentionPorts::Decode {
+                            prepared_q,
+                            ready_flag,
+                            signal_gen,
+                            mid_out,
+                            mid_stats,
+                            gate,
+                        } => {
+                            let (gen_val, timeline, sender, bufs) = {
+                                let mut rt = self.sandwich_runtime()?;
+                                let gen_val = rt.next_gen();
+                                let timeline = rt.timeline.clone();
+                                let sender = rt.sender();
+                                let bufs = rt
+                                    .decode_buffers(index, rows, q_heads as u64)
+                                    .map_err(invalid)?
+                                    .clone();
+                                (gen_val, timeline, sender, bufs)
+                            };
+                            active
+                                .write_input(signal_gen, &gen_val.to_le_bytes())
+                                .map_err(SubmitError::from)?;
+                            bindings
+                                .set(&self.unallocating(), prepared_q, &bufs.prepared_q)
+                                .map_err(SubmitError::from)?;
+                            bindings
+                                .set(&self.unallocating(), ready_flag, &bufs.ready_flag)
+                                .map_err(SubmitError::from)?;
+                            bindings
+                                .set(&self.unallocating(), mid_out, &bufs.mid_out)
+                                .map_err(SubmitError::from)?;
+                            bindings
+                                .set(&self.unallocating(), mid_stats, &bufs.mid_stats)
+                                .map_err(SubmitError::from)?;
+                            bindings
+                                .set_timeline(*gate, &timeline, u64::from(gen_val))
+                                .map_err(SubmitError::from)?;
+                            submitter.pending_sandwich.push((
+                                sender,
+                                SandwichDecodeJob {
+                                    store: sw_store,
+                                    layer_idx,
+                                    row_seq_ids,
+                                    attn_scale,
+                                    q_heads,
+                                    signal_gen: gen_val,
+                                    prepared_q: bufs.prepared_q,
+                                    ready_flag: bufs.ready_flag,
+                                    mid_out: bufs.mid_out,
+                                    mid_stats: bufs.mid_stats,
+                                    timeline,
+                                    cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                                },
+                            ));
+                        }
+                        SandwichAttentionPorts::Prefill {
+                            signal_gen,
+                            mid_k_data,
+                            mid_v_data,
+                            mid_k_scale,
+                            mid_v_scale,
+                            middle_len,
+                        } => {
+                            let mut unique_nonempty_seq: Option<u64> = None;
+                            let mut mlen: u32 = 0;
+                            {
+                                let guard = sw_store.lock().unwrap_or_else(|e| e.into_inner());
+                                for seq_id in row_seq_ids.iter().flatten().copied() {
+                                    let seq_mlen =
+                                        guard.sequence_middle_len(seq_id, layer_idx).unwrap_or(0);
+                                    if seq_mlen > 0 {
+                                        if let Some(prev) = unique_nonempty_seq {
+                                            if prev != seq_id {
+                                                return Err(invalid(
+                                                    "sandwich prefill batch contains multiple sequences with non-empty middle history",
+                                                ));
+                                            }
+                                        } else {
+                                            unique_nonempty_seq = Some(seq_id);
+                                            mlen = u32::try_from(seq_mlen).map_err(|_| {
+                                                invalid("sandwich middle length exceeds u32")
+                                            })?;
+                                        }
+                                    }
+                                }
+                            }
+                            active
+                                .write_input(signal_gen, &0u32.to_le_bytes())
+                                .map_err(SubmitError::from)?;
+                            active
+                                .write_input(middle_len, &mlen.to_le_bytes())
+                                .map_err(SubmitError::from)?;
+                            let cap = self.geometry.context_limit.max(1);
+                            let slot_idx = layer_idx & 1;
+                            let mut rt = self.sandwich_runtime()?;
+                            let staging = rt
+                                .prefill_staging(cap, kv_heads as u64)
+                                .map_err(invalid)?;
+                            let slot = &mut staging.slots[slot_idx];
+                            if let Some(seq_id) = unique_nonempty_seq {
+                                if slot.cached != Some((seq_id, layer_idx, mlen)) {
+                                    if let Some((prev_sub, prev_epoch)) = slot.in_use.take() {
+                                        if prev_sub == submitter.submitter_id {
+                                            submitter.wait_through_epoch(prev_epoch)?;
+                                        }
+                                    }
+                                    let uploaded = slot
+                                        .upload_layer(&sw_store, seq_id, layer_idx)
+                                        .map_err(invalid)?;
+                                    debug_assert_eq!(uploaded, mlen);
+                                }
+                                sandwich_prefill_slot = Some((cap, kv_heads as u64, slot_idx));
+                            }
+                            bindings
+                                .set(&self.unallocating(), mid_k_data, &slot.mid_k_data)
+                                .map_err(SubmitError::from)?;
+                            bindings
+                                .set(&self.unallocating(), mid_v_data, &slot.mid_v_data)
+                                .map_err(SubmitError::from)?;
+                            bindings
+                                .set(&self.unallocating(), mid_k_scale, &slot.mid_k_scale)
+                                .map_err(SubmitError::from)?;
+                            bindings
+                                .set(&self.unallocating(), mid_v_scale, &slot.mid_v_scale)
+                                .map_err(SubmitError::from)?;
+                        }
+                    }
+                }
             }
             if let Some(BankPorts { components, controls: recurrent }) = &graph.state.bank {
                 let arenas = state.recurrent_arenas()?;
@@ -4213,6 +4462,13 @@ impl NativeTargetProgram {
                     bank.map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs).map_err(invalid))
                 })
             })?;
+            if let Some((cap, kv_u64, slot_idx)) = sandwich_prefill_slot {
+                let queued_epoch = submitter.last_queued_epoch();
+                let mut rt = self.sandwich_runtime()?;
+                if let Ok(staging) = rt.prefill_staging(cap, kv_u64) {
+                    staging.slots[slot_idx].in_use = Some((submitter.submitter_id, queued_epoch));
+                }
+            }
             if let (Some(bank), Some(spans)) = (bank, spans) {
                 bank.block_sampled(graph, index, spans).map_err(invalid)?;
             }

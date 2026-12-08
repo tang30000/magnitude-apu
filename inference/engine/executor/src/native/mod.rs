@@ -49,7 +49,7 @@ pub(crate) use target::{
     KimiKernels, RecurrentFormKernels, RecurrentKernels, RecurrentStepKernels, RoutedDecodeKernels,
     RoutedKernels,
     CandidateKernels, IndexerKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, ProjectRowsKey, ProjectSegmentsKey, RangedKernels,
-    SelectedPrefillKernel, SelectionKernels, SelectionKeyKernels,
+    SelectedPrefillKernel, SandwichAttentionKernels, SelectionKernels, SelectionKeyKernels,
     MixingKernels, ShortConvKernels, SinkhornKernels, StateSpaceKernels, StreamsEntryKernels,
     StreamsKernels,
     SublayerOutput, TableConversion,

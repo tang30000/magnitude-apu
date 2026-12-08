@@ -958,6 +958,7 @@ impl<'h> HeadSplit<'h> {
             selection,
             picked: None,
             controls: crate::programs::graph::draft::ControlSource::Uploaded,
+            sandwich_cap: 1,
         })?;
         let (feed_forward, feed_forward_numbers) = self.feed_forward.clone();
         let form = HeadForm {

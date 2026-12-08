@@ -352,6 +352,7 @@ impl ModelStateLayout {
 #[derive(Default)]
 struct HistoryDomains {
     token: Vec<ComponentDescriptor>,
+    sandwich: Vec<ComponentDescriptor>,
     windows: Vec<(usize, Vec<ComponentDescriptor>)>,
     shared: Vec<(LayerRef, Vec<LayerRef>)>,
     /// The produced domains of each rate, in order of first use: the
@@ -388,7 +389,15 @@ impl HistoryDomains {
             let layer = owner.source(block, part);
             match &source.rows {
                 HistoryRows::Own(RowProducer::Projected(rows)) => {
-                    self.own(rows.domain, history_component(attention, layer, codec, activation)?)?
+                    let component = history_component(attention, layer, codec, activation)?;
+                    if codec == KvCodec::SandwichInt4
+                        && rows.domain == TokenDomain::Token
+                        && matches!(owner, Owner::Target)
+                    {
+                        self.sandwich.push(component);
+                    } else {
+                        self.own(rows.domain, component)?;
+                    }
                 }
                 HistoryRows::Own(RowProducer::Pooled(rows)) => {
                     self.pool(layer, rows, attention.width, activation)?
@@ -547,8 +556,14 @@ impl HistoryDomains {
         let token = (!self.token.is_empty()).then_some(HistoryDomainLayout::Token {
             components: self.token,
         });
+        let sandwich = (!self.sandwich.is_empty()).then_some(HistoryDomainLayout::Sandwich {
+            sink: crate::domain::DEFAULT_SANDWICH_SINK,
+            local: crate::domain::DEFAULT_SANDWICH_LOCAL,
+            components: self.sandwich,
+        });
         token
             .into_iter()
+            .chain(sandwich)
             .chain(
                 self.windows
                     .into_iter()
@@ -752,6 +767,38 @@ pub fn kv_codec_policy(decoder: &Decoder, requested: Option<KvCodec>) -> Result<
         None => Ok(KvCodec::AffineK8V4),
         Some(codec) if own_store && codec != KvCodec::Dense => {
             Err("a lossy KV codec over the model's dense-only history rows".into())
+        }
+        Some(KvCodec::SandwichInt4) => {
+            for block in &decoder.blocks {
+                for sublayer in &block.sublayers {
+                    if let Operator::Attention(attention) = &sublayer.op {
+                        if attention.width != ampome_apu_sandwich::HEAD_DIM as u64 {
+                            return Err(format!(
+                                "sandwich-int4 requires head width {}, got {}",
+                                ampome_apu_sandwich::HEAD_DIM,
+                                attention.width
+                            ));
+                        }
+                        let group = attention.heads.checked_div(attention.kv_heads).unwrap_or(0);
+                        if attention.kv_heads == 0
+                            || group == 0
+                            || !attention.heads.is_multiple_of(attention.kv_heads)
+                            || (group as usize) > ampome_apu_sandwich::MAX_GROUP
+                        {
+                            return Err(format!(
+                                "sandwich-int4 requires GQA group (heads / kv_heads) in 1..={}, got {}/{}",
+                                ampome_apu_sandwich::MAX_GROUP,
+                                attention.heads,
+                                attention.kv_heads
+                            ));
+                        }
+                        if !matches!(attention.query_keys, magnitude_family_contracts::QueryKeys::Direct) {
+                            return Err("sandwich-int4 requires direct query keys".into());
+                        }
+                    }
+                }
+            }
+            Ok(KvCodec::SandwichInt4)
         }
         Some(codec) => Ok(codec),
     }

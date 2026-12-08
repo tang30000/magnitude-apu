@@ -6,8 +6,9 @@ use crate::{
 };
 use magnitude_kernels::{
     attention_append_dense, attention_append_k8v4, attention_decode, attention_decode_k8v4,
-    attention_output, attention_prefill, attention_prefill_k8v4, attention_project, block_fwht_256,
-    dense_expand,
+    attention_decode_sandwich_gpu, attention_output, attention_prefill, attention_prefill_k8v4,
+    attention_prefill_sandwich_middle, attention_project, attention_sandwich_merge,
+    block_fwht_256, dense_expand,
     dense_output, embedding_rows, gated_delta_chunk, gated_delta_project,
     gated_delta_project_convolved, gated_delta_step, gated_delta_step_convolved,
     gated_post_norm_residual, kimi_delta_chunk, kimi_delta_step,
@@ -665,6 +666,13 @@ pub struct GatedPostNormKernels {
     pub residual: NativeKernel<gated_post_norm_residual::Entry>,
 }
 
+#[derive(Clone, Debug)]
+pub struct SandwichAttentionKernels {
+    pub decode_gpu: NativeKernel<attention_decode_sandwich_gpu::Entry>,
+    pub prefill_middle: NativeKernel<attention_prefill_sandwich_middle::Entry>,
+    pub merge: NativeKernel<attention_sandwich_merge::Entry>,
+}
+
 /// The fused attention entries of one history codec: `decode` for decode row
 /// classes, `prefill` for the rest. The codec fixes the history planes the
 /// entries take, in the order of the codec's plane descriptors.
@@ -674,6 +682,7 @@ pub enum AttentionHistoryKernels {
         append: NativeKernel<attention_append_dense::Entry>,
         decode: DenseDecodeKernels,
         prefill: NativeKernel<attention_prefill::Entry>,
+        sandwich: Option<SandwichAttentionKernels>,
     },
     AffineK8V4 {
         append: NativeKernel<attention_append_k8v4::Entry>,

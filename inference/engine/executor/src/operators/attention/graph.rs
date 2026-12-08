@@ -47,12 +47,14 @@ use crate::{
 use magnitude_family_contracts::{Rotary, WeightKind, WeightScope};
 use magnitude_kernels::{
     attention_append_dense, attention_append_k8v4, attention_decode, attention_decode_k8v4,
-    attention_output, attention_prefill, attention_prefill_k8v4, attention_project, candidate_rows,
+    attention_decode_sandwich_gpu, attention_output, attention_prefill, attention_prefill_k8v4,
+    attention_prefill_sandwich_middle, attention_project, attention_sandwich_merge, candidate_rows,
     pool_rows, project_rows, select_unit_segments, unit_reads, widen_rows,
 };
 use magnitude_state::{CodecSpec, HistoryEncoding, HistoryValue};
 use seismic::{
-    Argument, Dim, Element, NativeGraph, NativePort, WorkflowTensor, WorkflowTensorView,
+    Argument, Dim, Element, NativeGraph, NativePort, NativeTimelinePort, WorkflowTensor,
+    WorkflowTensorView,
 };
 
 /// An attention block's entries; each projection's by row range.
@@ -129,12 +131,26 @@ impl<'a, G: GraphDraft + 'a> Clone for SelectedPrefillEntries<'a, G> {
     }
 }
 
+pub(crate) struct SandwichAttentionEntries<'a, G: GraphDraft + 'a> {
+    pub decode_gpu: G::Binding<'a, attention_decode_sandwich_gpu::Entry>,
+    pub prefill_middle: G::Binding<'a, attention_prefill_sandwich_middle::Entry>,
+    pub merge: G::Binding<'a, attention_sandwich_merge::Entry>,
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for SandwichAttentionEntries<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for SandwichAttentionEntries<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 pub(crate) enum AttentionHistoryEntries<'a, G: GraphDraft + 'a> {
     Dense {
         codec: CodecSpec,
         append: G::Binding<'a, attention_append_dense::Entry>,
         decode: DenseDecodeEntries<'a, G>,
         prefill: G::Binding<'a, attention_prefill::Entry>,
+        sandwich: Option<SandwichAttentionEntries<'a, G>>,
     },
     AffineK8V4 {
         codec: CodecSpec,
@@ -214,6 +230,7 @@ impl<'a> From<&'a AttentionKernels> for AttentionGraphEntries<'a, NativeGraph> {
                 append,
                 decode,
                 prefill,
+                sandwich,
             } => AttentionHistoryEntries::Dense {
                 codec: kernels.codec,
                 append,
@@ -222,6 +239,11 @@ impl<'a> From<&'a AttentionKernels> for AttentionGraphEntries<'a, NativeGraph> {
                     DenseDecodeKernels::Prefill(kernel) => DenseDecodeEntries::Prefill(kernel),
                 },
                 prefill,
+                sandwich: sandwich.as_ref().map(|sw| SandwichAttentionEntries {
+                    decode_gpu: &sw.decode_gpu,
+                    prefill_middle: &sw.prefill_middle,
+                    merge: &sw.merge,
+                }),
             },
             AttentionHistoryKernels::AffineK8V4 {
                 append,
@@ -330,6 +352,8 @@ pub(crate) struct CheckedAttentionEntries {
     low_rank_query: Option<CheckedLowRankQueryEntries>,
     /// An indexing index-list source's entries.
     picked: Option<CheckedPickedEntries>,
+    /// Double-Sandwich CPU/GPU hybrid attention enabled on CUDA.
+    sandwich: bool,
 }
 
 /// An indexing index-list source's entry elements: an own source's `u | g`
@@ -578,6 +602,7 @@ impl CheckedAttentionEntries {
             }),
             tail: CheckedTailEntries::from_tail(binding.tail, binding.output, binding.activation),
             history: binding.history,
+            sandwich: binding.sandwich && backend == seismic::BackendName::Cuda,
         })
     }
 
@@ -594,6 +619,11 @@ impl CheckedAttentionEntries {
                     DenseDecodeEntries::Prefill(G::bind(&self.mix[..]))
                 },
                 prefill: G::bind(&self.mix[..]),
+                sandwich: self.sandwich.then(|| SandwichAttentionEntries {
+                    decode_gpu: G::bind(&self.mix[..]),
+                    prefill_middle: G::bind(&[]),
+                    merge: G::bind(&self.mix[..]),
+                }),
             },
             HistoryEncoding::Affine => AttentionHistoryEntries::AffineK8V4 {
                 codec: self.history,
@@ -1249,6 +1279,26 @@ fn select<'a, G: GraphDraft + 'a>(
     ))
 }
 
+#[derive(Clone)]
+pub(crate) enum SandwichAttentionPorts {
+    Decode {
+        prepared_q: NativePort,
+        ready_flag: NativePort,
+        signal_gen: NativePort,
+        mid_out: NativePort,
+        mid_stats: NativePort,
+        gate: NativeTimelinePort<seismic::timeline::Gate>,
+    },
+    Prefill {
+        signal_gen: NativePort,
+        mid_k_data: NativePort,
+        mid_v_data: NativePort,
+        mid_k_scale: NativePort,
+        mid_v_scale: NativePort,
+        middle_len: NativePort,
+    },
+}
+
 /// The layer's history planes, bound to the state store's planes per run, in
 /// the order of the history codec's plane descriptors (the key's planes,
 /// then the value's): dense key and value, or affine key codes, key
@@ -1260,6 +1310,8 @@ pub(crate) struct AttentionStatePorts {
     pub indexer: Option<IndexerHistoryPorts>,
     /// An index-list source's planes and tables.
     pub picked: Option<PickedPorts>,
+    /// Double-Sandwich CPU/GPU hybrid attention ports, if enabled.
+    pub sandwich: Option<SandwichAttentionPorts>,
 }
 
 /// A selected read's indexer planes and per-run tables, present together by
@@ -2367,9 +2419,16 @@ pub(crate) fn mix<'a, G: GraphDraft + 'a>(
     };
     // Only an attending graph reads the picks: a history injection's append
     // reads none, and a graph port no entry reads is unbound.
+    let is_sandwich = matches!(
+        &history,
+        AttentionHistoryEntries::Dense {
+            sandwich: Some(_),
+            ..
+        }
+    );
     let unpicked_plane = match picked {
         Some(_) => None,
-        None if dense && !inject_only => Some(empty_plane(graph, constants)?),
+        None if dense && !inject_only && !is_sandwich => Some(empty_plane(graph, constants)?),
         None => None,
     };
     // The affine entries read none.
@@ -2526,6 +2585,7 @@ pub(crate) fn mix<'a, G: GraphDraft + 'a>(
                 planes,
                 indexer,
                 picked: None,
+                sandwich: None,
             },
             controls,
         ));
@@ -2684,7 +2744,193 @@ pub(crate) fn mix<'a, G: GraphDraft + 'a>(
         .tensor()
         .slice_leading(0, 0)
         .reshape(&[Dim::from(0), block_keys.clone()]);
+    let mut sandwich_ports: Option<SandwichAttentionPorts> = None;
     let attended = match &history {
+        AttentionHistoryEntries::Dense {
+            sandwich: Some(sw),
+            ..
+        } => {
+            if selection.is_some() || picked.is_some() {
+                return Err(
+                    "sandwich-int4 attention does not support selected or pooled reads".into(),
+                );
+            }
+            let gpu_dims: Vec<(&'static str, Dim)> = attend_dimensions
+                .iter()
+                .filter(|(name, _)| *name != "KS" && *name != "SK" && *name != "TS")
+                .cloned()
+                .collect();
+            let [_, _, _, _, dim_i, dim_u, _, _, _, _, dim_sk, ..] = widths.mix_statics(form);
+            let merge_dims = [
+                ("M", rows.clone()),
+                ("Q", heads.clone()),
+                ("W", width.clone()),
+                dim_i,
+                dim_u,
+                dim_sk,
+            ];
+            let mut gpu_out = graph.local_for(sw.decode_gpu, "gpu_out", &gpu_dims)?;
+            let mut gpu_stats = graph.local_for(sw.decode_gpu, "gpu_stats", &gpu_dims)?;
+            let signal_gen = graph.input_for(sw.decode_gpu, "signal_gen", &gpu_dims)?;
+            let [history_key, history_value] = entry_planes(&mut planes, absent_values.as_mut())?;
+            if decode_rows {
+                let mut prepared_q = graph.port_for(sw.decode_gpu, "prepared_q", &gpu_dims)?;
+                let mut ready_flag = graph.port_for(sw.decode_gpu, "ready_flag", &gpu_dims)?;
+                graph.enqueue(
+                    sw.decode_gpu,
+                    &gpu_dims,
+                    attention_decode_sandwich_gpu::WorkflowArgs {
+                        query: (&query).into(),
+                        gate: (&gate).into(),
+                        key: (&key).into(),
+                        value: (&value).into(),
+                        query_norm: (&query_norm).into(),
+                        key_norm: (&key_norm).into(),
+                        value_norm: (&value_norm).into(),
+                        rotary_components: components.port().tensor().into(),
+                        rotary_frequencies: frequencies.port().tensor().into(),
+                        rotary_amplitudes: amplitudes.port().tensor().into(),
+                        coordinates: controls.coordinates.tensor().into(),
+                        visible: (&visible).into(),
+                        fresh: (&fresh).into(),
+                        destinations: (&destinations).into(),
+                        history_key: history_key.tensor_mut().into(),
+                        history_value: history_value.tensor_mut().into(),
+                        form: (&form_table).into(),
+                        gpu_out: gpu_out.tensor_mut().into(),
+                        gpu_stats: gpu_stats.tensor_mut().into(),
+                        prepared_q: prepared_q.tensor_mut().into(),
+                        ready_flag: ready_flag.tensor_mut().into(),
+                        epsilon: topology.head_epsilon.f32(),
+                        scale,
+                        gate_function,
+                        slab_rows,
+                        key_block: key_rounding.block,
+                        key_element: key_rounding.element,
+                        key_scale: key_rounding.scale,
+                        key_amax_floor: key_rounding.amax_floor,
+                        signal_gen: signal_gen.tensor().into(),
+                    },
+                )?;
+                let mid_out = graph.port_for(sw.merge, "mid_out", &merge_dims)?;
+                let mid_stats = graph.port_for(sw.merge, "mid_stats", &merge_dims)?;
+                let gate_node = graph.timeline(seismic::timeline::Wait);
+                let merged = graph.enqueue(
+                    sw.merge,
+                    &merge_dims,
+                    attention_sandwich_merge::WorkflowArgs {
+                        query: (&query).into(),
+                        gate: (&gate).into(),
+                        sinks: (&sinks).into(),
+                        gpu_out: gpu_out.tensor().into(),
+                        gpu_stats: gpu_stats.tensor().into(),
+                        mid_out: mid_out.tensor().into(),
+                        mid_stats: mid_stats.tensor().into(),
+                        gate_function,
+                    },
+                )?;
+                sandwich_ports = Some(SandwichAttentionPorts::Decode {
+                    prepared_q,
+                    ready_flag,
+                    signal_gen,
+                    mid_out,
+                    mid_stats,
+                    gate: gate_node,
+                });
+                merged.value
+            } else {
+                let mut prepared_q = graph.local_for(sw.decode_gpu, "prepared_q", &gpu_dims)?;
+                let mut ready_flag = graph.local_for(sw.decode_gpu, "ready_flag", &gpu_dims)?;
+                graph.enqueue(
+                    sw.decode_gpu,
+                    &gpu_dims,
+                    attention_decode_sandwich_gpu::WorkflowArgs {
+                        query: (&query).into(),
+                        gate: (&gate).into(),
+                        key: (&key).into(),
+                        value: (&value).into(),
+                        query_norm: (&query_norm).into(),
+                        key_norm: (&key_norm).into(),
+                        value_norm: (&value_norm).into(),
+                        rotary_components: components.port().tensor().into(),
+                        rotary_frequencies: frequencies.port().tensor().into(),
+                        rotary_amplitudes: amplitudes.port().tensor().into(),
+                        coordinates: controls.coordinates.tensor().into(),
+                        visible: (&visible).into(),
+                        fresh: (&fresh).into(),
+                        destinations: (&destinations).into(),
+                        history_key: history_key.tensor_mut().into(),
+                        history_value: history_value.tensor_mut().into(),
+                        form: (&form_table).into(),
+                        gpu_out: gpu_out.tensor_mut().into(),
+                        gpu_stats: gpu_stats.tensor_mut().into(),
+                        prepared_q: prepared_q.tensor_mut().into(),
+                        ready_flag: ready_flag.tensor_mut().into(),
+                        epsilon: topology.head_epsilon.f32(),
+                        scale,
+                        gate_function,
+                        slab_rows,
+                        key_block: key_rounding.block,
+                        key_element: key_rounding.element,
+                        key_scale: key_rounding.scale,
+                        key_amax_floor: key_rounding.amax_floor,
+                        signal_gen: signal_gen.tensor().into(),
+                    },
+                )?;
+                let mid_dims = [
+                    ("M", rows.clone()),
+                    ("CAP", numbers.sandwich_cap.clone()),
+                    ("KV", kv_heads.clone()),
+                    ("G", widths.group.clone()),
+                    ("W", width.clone()),
+                ];
+                let mid_k_data = graph.port_for(sw.prefill_middle, "mid_k_data", &mid_dims)?;
+                let mid_v_data = graph.port_for(sw.prefill_middle, "mid_v_data", &mid_dims)?;
+                let mid_k_scale = graph.port_for(sw.prefill_middle, "mid_k_scale", &mid_dims)?;
+                let mid_v_scale = graph.port_for(sw.prefill_middle, "mid_v_scale", &mid_dims)?;
+                let middle_len = graph.input_for(sw.prefill_middle, "middle_len", &mid_dims)?;
+                let mut mid_out = graph.local_for(sw.prefill_middle, "mid_out", &mid_dims)?;
+                let mut mid_stats = graph.local_for(sw.prefill_middle, "mid_stats", &mid_dims)?;
+                graph.enqueue(
+                    sw.prefill_middle,
+                    &mid_dims,
+                    attention_prefill_sandwich_middle::WorkflowArgs {
+                        prepared_q: prepared_q.tensor().into(),
+                        mid_k_data: mid_k_data.tensor().into(),
+                        mid_v_data: mid_v_data.tensor().into(),
+                        mid_k_scale: mid_k_scale.tensor().into(),
+                        mid_v_scale: mid_v_scale.tensor().into(),
+                        mid_out: mid_out.tensor_mut().into(),
+                        mid_stats: mid_stats.tensor_mut().into(),
+                        middle_len: middle_len.tensor().into(),
+                        scale,
+                    },
+                )?;
+                let merged = graph.enqueue(
+                    sw.merge,
+                    &merge_dims,
+                    attention_sandwich_merge::WorkflowArgs {
+                        query: (&query).into(),
+                        gate: (&gate).into(),
+                        sinks: (&sinks).into(),
+                        gpu_out: gpu_out.tensor().into(),
+                        gpu_stats: gpu_stats.tensor().into(),
+                        mid_out: mid_out.tensor().into(),
+                        mid_stats: mid_stats.tensor().into(),
+                        gate_function,
+                    },
+                )?;
+                sandwich_ports = Some(SandwichAttentionPorts::Prefill {
+                    signal_gen,
+                    mid_k_data,
+                    mid_v_data,
+                    mid_k_scale,
+                    mid_v_scale,
+                    middle_len,
+                });
+                merged.value
+            }
+        }
         AttentionHistoryEntries::Dense {
             decode: DenseDecodeEntries::Decode(kernel),
             ..
@@ -2759,6 +3005,7 @@ pub(crate) fn mix<'a, G: GraphDraft + 'a>(
             planes,
             indexer,
             picked: picked_state,
+            sandwich: sandwich_ports,
         },
         controls,
     ))
@@ -3027,6 +3274,7 @@ mod tests {
                 selection: None,
                 grouped: None,
                 picked: None,
+                sandwich: false,
             }
         };
         let v41 = AttentionShape {

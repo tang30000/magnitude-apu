@@ -184,10 +184,28 @@ pub(crate) fn cuda_primary_ctx_reserve(
 ///
 /// Applied strictly to elastic bank cache sizing (`import_room`, `hold_room`,
 /// `target`), never to `budget()` / `room()` / resident model admission.
+/// Threshold at which discrete WDDM/TTM elastic VRAM reserve starts ramping
+/// above the base margin. Defaults to 75% (`capacity * 3 / 4`); overrideable
+/// via `MAGNITUDE_WDDM_SPILL_PCT` (clamped to `[50, 95]`) for controlled
+/// experimentation without altering hard OOM admission budgets.
+fn discrete_spill_point(capacity: u64) -> u64 {
+    static SPILL_PCT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    match *SPILL_PCT.get_or_init(|| {
+        std::env::var("MAGNITUDE_WDDM_SPILL_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|pct| pct.clamp(50, 95))
+    }) {
+        Some(pct) => u64::try_from(u128::from(capacity) * u128::from(pct) / 100)
+            .unwrap_or(capacity),
+        None => (capacity / 4).saturating_mul(3),
+    }
+}
+
 pub(crate) fn discrete_device_cache_reserve(capacity: u64, projected_used: u64) -> u64 {
     const MIB: u64 = 1 << 20;
     let base = (capacity / 32).min(512 * MIB);
-    let spill_point = (capacity / 4).saturating_mul(3);
+    let spill_point = discrete_spill_point(capacity);
     let extra = projected_used
         .min(capacity)
         .saturating_sub(spill_point)
@@ -206,7 +224,7 @@ pub(crate) fn discrete_device_safe_occupancy(capacity: u64, external_used: u64, 
     const MIB: u64 = 1 << 20;
     let base = (capacity / 32).min(512 * MIB);
     let max_with_base = process_budget.saturating_sub(base);
-    let spill_point = (capacity / 4).saturating_mul(3);
+    let spill_point = discrete_spill_point(capacity);
     if external_used.saturating_add(max_with_base) <= spill_point {
         return max_with_base;
     }

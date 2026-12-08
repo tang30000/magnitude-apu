@@ -55,7 +55,8 @@ use magnitude_family_contracts::{
     ModelDefinition, SublayerIndex, WeightKind, WeightScope,
 };
 use magnitude_kernels::{
-    attention_append_dense, attention_rel_bias, block_fwht_256, candidate_blocks, candidate_rows,
+    attention_append_dense, attention_decode_sandwich_gpu, attention_prefill_sandwich_middle,
+    attention_rel_bias, attention_sandwich_merge, block_fwht_256, candidate_blocks, candidate_rows,
     cluster_token_rows,
     conditioning_overlay, corrector_attention,
     corrector_factors, corrector_features, corrector_nodes, corrector_path, corrector_rows,
@@ -1728,14 +1729,70 @@ impl<'a> Preparation<'a> {
                     },
                     statics & append_statics
                 );
+                let sandwich = if binding.sandwich && self.spec.backend() == BackendName::Cuda {
+                    let gpu_statics: Vec<(&'static str, u64)> = shape
+                        .dense_mix_statics()
+                        .into_iter()
+                        .filter(|(k, _)| *k != "KS" && *k != "SK")
+                        .collect();
+                    let decode_gpu = fixed!(
+                        self.spec,
+                        attention_decode_sandwich_gpu,
+                        format!("{shape:?}"),
+                        attention_decode_sandwich_gpu::Elements {
+                            A: binding.activation
+                        },
+                        statics &gpu_statics
+                    );
+                    let mid_statics = [
+                        ("KV", shape.widths.kv_heads),
+                        ("G", shape.widths.group),
+                        ("W", shape.widths.width),
+                    ];
+                    let prefill_middle = self.spec.fixed(
+                        &format!("{shape:?}"),
+                        &mid_statics,
+                        attention_prefill_sandwich_middle::native_entry(),
+                    )?;
+                    let merge_statics = [
+                        ("Q", shape.heads()),
+                        ("W", shape.widths.width),
+                        ("I", shape.interleaved_gate()),
+                        ("U", shape.separate_gate()),
+                        ("SK", u64::from(shape.form.sinks)),
+                    ];
+                    let merge = fixed!(
+                        self.spec,
+                        attention_sandwich_merge,
+                        format!("{shape:?}"),
+                        attention_sandwich_merge::Elements {
+                            A: binding.activation
+                        },
+                        statics &merge_statics
+                    );
+                    decode_gpu
+                        .zip(prefill_middle)
+                        .zip(merge)
+                        .map(|((decode_gpu, prefill_middle), merge)| {
+                            Some(SandwichAttentionKernels {
+                                decode_gpu,
+                                prefill_middle,
+                                merge,
+                            })
+                        })
+                } else {
+                    Some(None)
+                };
                 decode
                     .zip(prefill)
                     .zip(append)
+                    .zip(sandwich)
                     .map(
-                        |((decode, prefill), append)| AttentionHistoryKernels::Dense {
+                        |(((decode, prefill), append), sandwich)| AttentionHistoryKernels::Dense {
                             append,
                             decode,
                             prefill,
+                            sandwich,
                         },
                     )
             }

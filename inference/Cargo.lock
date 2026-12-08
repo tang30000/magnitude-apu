@@ -38,6 +38,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "ampome-apu-sandwich"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2318,6 +2325,7 @@ dependencies = [
 name = "magnitude-executor"
 version = "0.1.0"
 dependencies = [
+ "ampome-apu-sandwich",
  "gimli",
  "libc",
  "magnitude-artifacts",
@@ -2487,6 +2495,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "magnitude-family-qwen3"
+version = "0.1.0"
+dependencies = [
+ "magnitude-artifacts",
+ "magnitude-family-common",
+ "magnitude-family-contracts",
+]
+
+[[package]]
 name = "magnitude-family-qwen35"
 version = "0.1.0"
 dependencies = [
@@ -2521,6 +2538,7 @@ dependencies = [
  "magnitude-family-llama",
  "magnitude-family-muse-glimmer",
  "magnitude-family-nemotron-h",
+ "magnitude-family-qwen3",
  "magnitude-family-qwen35",
  "magnitude-family-qwen4exp",
 ]
@@ -2856,6 +2874,7 @@ dependencies = [
 name = "magnitude-state"
 version = "0.1.0"
 dependencies = [
+ "ampome-apu-sandwich",
  "magnitude-family-contracts",
  "magnitude-kernels",
  "seismic",

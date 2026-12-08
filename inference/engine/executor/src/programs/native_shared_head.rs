@@ -683,6 +683,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                         read: AttentionReadControls { visible, fresh, history_tiles: None },
                         indexer: None,
                         picked: None,
+                        sandwich: _,
                     }),
                 bank: None,
             } = state

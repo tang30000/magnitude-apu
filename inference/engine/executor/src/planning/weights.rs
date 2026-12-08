@@ -1414,6 +1414,9 @@ pub struct AttentionBinding {
     /// The second source a row reads by its picks (`KS = shape.widths.picks`);
     /// none for a layer reading one source.
     pub picked: Option<PickedBinding>,
+    /// Whether this layer uses Double-Sandwich (`ampome-apu-sandwich`) hybrid
+    /// GPU BF16 [Sink|Local|Fresh] + CPU/GPU Split-Half INT4 middle attention.
+    pub sandwich: bool,
 }
 
 /// A layer's second source as its entries bind it: its own pooled rows

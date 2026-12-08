@@ -148,6 +148,7 @@ pub enum KvCodec {
     Dense,
     AffineK8V4,
     RotatedK4V4,
+    SandwichInt4,
 }
 
 impl std::str::FromStr for KvCodec {
@@ -159,8 +160,9 @@ impl std::str::FromStr for KvCodec {
             "dense" => Ok(Self::Dense),
             "affine-k8v4" => Ok(Self::AffineK8V4),
             "rotated-k4v4" => Ok(Self::RotatedK4V4),
+            "sandwich-int4" => Ok(Self::SandwichInt4),
             _ => Err(format!(
-                "unknown KV codec {name}: expected dense, affine-k8v4 or rotated-k4v4"
+                "unknown KV codec {name}: expected dense, affine-k8v4, rotated-k4v4 or sandwich-int4"
             )),
         }
     }
@@ -172,6 +174,7 @@ impl KvCodec {
             Self::Dense => "dense",
             Self::AffineK8V4 => "affine_k8_uniform_v4",
             Self::RotatedK4V4 => "rotated_k4_uniform_v4",
+            Self::SandwichInt4 => "sandwich_int4",
         }
     }
 
@@ -194,7 +197,7 @@ impl KvCodec {
     /// The policy's key and value codecs.
     const fn codecs(self, dense_dtype: DType) -> (Codec, Codec) {
         match self {
-            Self::Dense => (
+            Self::Dense | Self::SandwichInt4 => (
                 Codec::Dense { dtype: dense_dtype },
                 Codec::Dense { dtype: dense_dtype },
             ),

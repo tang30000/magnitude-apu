@@ -15,6 +15,7 @@ magnitude-family-lfm2 = { path = "../lfm2" }
 magnitude-family-llama = { path = "../llama" }
 magnitude-family-muse-glimmer = { path = "../muse_glimmer" }
 magnitude-family-nemotron-h = { path = "../nemotron_h" }
+magnitude-family-qwen3 = { path = "../qwen3" }
 magnitude-family-qwen35 = { path = "../qwen35" }
 magnitude-family-qwen4exp = { path = "../qwen4exp" }
 

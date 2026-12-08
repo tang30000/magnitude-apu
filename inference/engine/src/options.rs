@@ -1019,6 +1019,7 @@ enum KvCodecEncoding {
     Dense,
     AffineK8V4,
     RotatedK4V4,
+    SandwichInt4,
 }
 
 /// A named KV policy in [`KvCodecEncoding`], or none.

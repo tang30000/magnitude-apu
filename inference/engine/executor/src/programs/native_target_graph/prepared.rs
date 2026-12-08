@@ -578,6 +578,7 @@ fn head_tap_window(state: &StateResourcePlan) -> Option<usize> {
             }
             magnitude_state::HistoryDomainKind::Shared { .. } => {}
             magnitude_state::HistoryDomainKind::Token
+            | magnitude_state::HistoryDomainKind::Sandwich { .. }
             | magnitude_state::HistoryDomainKind::Block { .. } => return None,
         }
     }

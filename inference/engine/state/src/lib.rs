@@ -17,8 +17,9 @@ pub use advance::{
 };
 pub use bank::{BankComponent, recurrent_bank_bytes};
 pub use domain::{
-    HistoryDomainId, HistoryDomainKind, HistoryDomainLayout, HistoryDomainPlan, HistoryReads,
-    HistorySource, chained_window_state_bytes, produced_domain, slab_regions, state_bytes,
+    DEFAULT_SANDWICH_LOCAL, DEFAULT_SANDWICH_SINK, HistoryDomainId, HistoryDomainKind,
+    HistoryDomainLayout, HistoryDomainPlan, HistoryReads, HistorySource,
+    chained_window_state_bytes, produced_domain, slab_regions, state_bytes,
 };
 pub use mesh::{
     MeshAdvanceResolution, MeshCheckpoint, MeshOwnedAdvance, MeshOwnedTailRelocation,
@@ -41,6 +42,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
+    sync::{Arc, Mutex},
 };
 
 /// Failures owned by the state store.
@@ -1478,6 +1480,7 @@ pub struct StateStore {
     backing: RefCell<StoreBacking>,
     banks: BankPool,
     zero_seed: BankHandle,
+    sandwich_store: Option<Arc<Mutex<ampome_apu_sandwich::SandwichStateStore>>>,
 }
 
 /// One store's demand for `rows` free rows in one stored history domain.
@@ -1729,6 +1732,32 @@ impl StateStore {
                 ))),
             });
         }
+        let mut sandwich_cfg: Option<ampome_apu_sandwich::SandwichConfig> = None;
+        for domain in &domains {
+            if let HistoryDomainKind::Sandwich { sink, local } = domain.kind {
+                let first = domain
+                    .components
+                    .first()
+                    .ok_or_else(|| Error::Request("empty sandwich domain".into()))?;
+                let cfg = ampome_apu_sandwich::SandwichConfig {
+                    n_layers: domain.components.len(),
+                    h_q: first.heads,
+                    h_kv: first.heads,
+                    head_dim: first.codec.key_width,
+                    sink_len: sink,
+                    local_window: local,
+                    initial_middle_capacity: 256,
+                };
+                sandwich_cfg = Some(cfg);
+            }
+        }
+        let sandwich_store = sandwich_cfg
+            .map(|cfg| {
+                ampome_apu_sandwich::SandwichStateStore::new(cfg)
+                    .map(|s| Arc::new(Mutex::new(s)))
+                    .map_err(Error::Request)
+            })
+            .transpose()?;
         let store = Rc::new(Self {
             device: charges.device(),
             pool,
@@ -1744,11 +1773,93 @@ impl StateStore {
             backing: RefCell::new(StoreBacking::new(history, recurrent)),
             banks,
             zero_seed,
+            sandwich_store,
         });
         Ok((store.clone(), StoreBindings { store }))
     }
     pub fn component_specs(&self) -> &[ComponentSpec] {
         &self.component_specs
+    }
+    pub fn sandwich_store(&self) -> Option<&Arc<Mutex<ampome_apu_sandwich::SandwichStateStore>>> {
+        self.sandwich_store.as_ref()
+    }
+    pub fn sandwich_layer_index(&self, domain: HistoryDomainId, layer: LayerRef) -> Option<usize> {
+        self.domains
+            .get(domain.0)?
+            .components
+            .iter()
+            .position(|c| c.layer == layer)
+    }
+    pub fn has_sandwich_domain(&self) -> bool {
+        self.domains
+            .iter()
+            .any(|d| matches!(d.kind, HistoryDomainKind::Sandwich { .. }))
+    }
+
+    /// Reads evicted BF16 KV physical ranges from GPU `SlabTensor` and quantizes
+    /// them into the CPU INT4 `SandwichStateStore` before releasing GPU claims.
+    fn evict_sandwich_rows(
+        &self,
+        domain_idx: usize,
+        seq_id: u64,
+        ranges: &[(usize, usize)],
+    ) -> Result<(), Error> {
+        let Some(sandwich_store) = &self.sandwich_store else {
+            return Ok(());
+        };
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let domain = &self.domains[domain_idx];
+        let backing = self.backing.borrow();
+        let slabs = &backing.history.slabs()[domain_idx].slabs;
+        let slab_rows = domain.slab_rows;
+
+        let mut layer_regions = Vec::with_capacity(domain.components.len());
+        let mut region_cursor = 0usize;
+        for (layer_idx, component) in domain.components.iter().enumerate() {
+            let planes = component.planes();
+            let mut key_region = None;
+            let mut val_region = None;
+            for (offset, plane) in planes.iter().enumerate() {
+                match (plane.vector, plane.name) {
+                    (VectorKind::Key, PlaneName::Dense) => key_region = Some(region_cursor + offset),
+                    (VectorKind::Value, PlaneName::Dense) => val_region = Some(region_cursor + offset),
+                    _ => {}
+                }
+            }
+            region_cursor += planes.len();
+            let (Some(kr), Some(vr)) = (key_region, val_region) else {
+                return Err(Error::Request(
+                    "sandwich domain requires dense key and value planes".into(),
+                ));
+            };
+            layer_regions.push((layer_idx, kr, vr));
+        }
+
+        let mut layer_kv_le: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(layer_regions.len());
+        let mut store_guard = sandwich_store.lock().unwrap_or_else(|e| e.into_inner());
+        for &(start, count) in ranges {
+            let mut off = 0usize;
+            while off < count {
+                let row = start + off;
+                let slab_rem = slab_rows - (row % slab_rows);
+                let chunk = (count - off).min(slab_rem);
+                layer_kv_le.clear();
+                for &(_layer_idx, kr, vr) in &layer_regions {
+                    let k_tensor = slabs.region_rows(kr, row as u64, chunk as u64)?;
+                    let v_tensor = slabs.region_rows(vr, row as u64, chunk as u64)?;
+                    let k_bytes = k_tensor.read_to_host()?;
+                    let v_bytes = v_tensor.read_to_host()?;
+                    layer_kv_le.push((k_bytes, v_bytes));
+                }
+                store_guard
+                    .append_middle_all_layers_bf16_le(seq_id, chunk, &layer_kv_le)
+                    .map_err(Error::Request)?;
+                off += chunk;
+            }
+        }
+        Ok(())
     }
     pub fn has_recurrent_components(&self) -> bool {
         !self.component_specs.is_empty()
@@ -2698,9 +2809,26 @@ impl StateStore {
             .map(|domain| {
                 let claims = Claims::new(&domain.arena, vec![]);
                 claims.set_live(true);
-                DomainHistory { start: 0, claims }
+                let sandwich = if matches!(domain.kind, HistoryDomainKind::Sandwich { .. }) {
+                    let store = self
+                        .sandwich_store
+                        .as_ref()
+                        .ok_or_else(|| Error::Request("missing sandwich store".into()))?;
+                    Some(
+                        ampome_apu_sandwich::SandwichSequenceHandle::new(store)
+                            .map_err(Error::Request)?,
+                    )
+                } else {
+                    None
+                };
+                Ok(DomainHistory {
+                    start: 0,
+                    claims,
+                    sink_claims: None,
+                    sandwich,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         Ok(SequenceState {
             snapshot: HistorySnapshot {
                 store: self.clone(),
@@ -2826,6 +2954,10 @@ struct DomainHistory {
     start: usize,
     /// Claims on exactly the rows `[start, position)`, in logical order.
     claims: Claims,
+    /// Pinned GPU sink claims `[0..sink)` for Sandwich domains once committed.
+    sink_claims: Option<Claims>,
+    /// RAII handle to the sequence's CPU INT4 Middle storage for Sandwich domains.
+    sandwich: Option<ampome_apu_sandwich::SandwichSequenceHandle>,
 }
 
 /// An accepted sequence position, its per-domain history claims, and its
@@ -2861,7 +2993,13 @@ impl HistorySnapshot {
         Rc::ptr_eq(&self.store, store)
     }
     fn history_ranges(&self, domain: HistoryDomainId) -> Vec<(usize, usize)> {
-        self.domains[domain.0].claims.ranges()
+        let d = &self.domains[domain.0];
+        let mut ranges = d
+            .sink_claims
+            .as_ref()
+            .map_or_else(Vec::new, Claims::ranges);
+        ranges.extend(d.claims.ranges());
+        ranges
     }
     fn history_start(&self, domain: HistoryDomainId) -> usize {
         self.domains[domain.0].start
@@ -2967,27 +3105,54 @@ impl SequenceState {
     pub fn history_start(&self, domain: HistoryDomainId) -> usize {
         self.snapshot.history_start(domain)
     }
+    pub fn sandwich_seq_id(&self, domain: HistoryDomainId) -> Option<u64> {
+        self.snapshot
+            .domains
+            .get(domain.0)
+            .and_then(|d| d.sandwich.as_ref().map(|h| h.seq_id()))
+    }
+    pub fn sandwich_middle_len(&self, domain: HistoryDomainId, layer: usize) -> usize {
+        self.snapshot
+            .domains
+            .get(domain.0)
+            .and_then(|d| d.sandwich.as_ref().map(|h| h.middle_len(layer)))
+            .unwrap_or(0)
+    }
     /// The referenced rows of a domain at positions `from` and later: the
     /// visible rows of a query whose window begins at `from`.
     pub fn visible_ranges(&self, domain: HistoryDomainId, from: usize) -> Vec<(usize, usize)> {
-        ranges_from(
-            &self.history_ranges(domain),
-            self.snapshot.domains[domain.0].start,
-            from,
-        )
+        let d = &self.snapshot.domains[domain.0];
+        let mut ranges = Vec::new();
+        if let Some(sink) = &d.sink_claims {
+            let sink_count = sink.rows();
+            if from < sink_count {
+                ranges.extend(ranges_from(&sink.ranges(), 0, from));
+            }
+        }
+        ranges.extend(ranges_from(&d.claims.ranges(), d.start, from));
+        ranges
     }
     /// The spans of `domain`'s accepted history.
     pub fn domain_span_count(&self, domain: HistoryDomainId) -> usize {
-        self.snapshot.domains[domain.0]
-            .claims
-            .entry(|entry| entry.ranges.len())
+        let d = &self.snapshot.domains[domain.0];
+        let sink_spans = d
+            .sink_claims
+            .as_ref()
+            .map_or(0, |s| s.entry(|entry| entry.ranges.len()));
+        sink_spans + d.claims.entry(|entry| entry.ranges.len())
     }
     /// The most spans any domain's history has.
     pub fn span_count(&self) -> usize {
         self.snapshot
             .domains
             .iter()
-            .map(|domain| domain.claims.entry(|entry| entry.ranges.len()))
+            .map(|domain| {
+                let sink_spans = domain
+                    .sink_claims
+                    .as_ref()
+                    .map_or(0, |s| s.entry(|entry| entry.ranges.len()));
+                sink_spans + domain.claims.entry(|entry| entry.ranges.len())
+            })
             .max()
             .unwrap_or(0)
     }
@@ -3005,18 +3170,48 @@ impl SequenceState {
     /// Release each domain's references before its first retained position:
     /// the trim floor, and for Window(n) `position - n`.
     fn trim(&mut self) {
-        for (domain, history) in self
+        for (domain_idx, (domain, history)) in self
             .snapshot
             .store
             .domains
             .iter()
             .zip(&mut self.snapshot.domains)
+            .enumerate()
         {
-            let retained =
-                domain.history_start(self.snapshot.position, self.snapshot.history_start);
-            if retained > history.start {
-                history.claims.drop_front(retained - history.start);
-                history.start = retained;
+            if let HistoryDomainKind::Sandwich { sink, .. } = domain.kind {
+                if history.sink_claims.is_none()
+                    && history.start == 0
+                    && history.claims.rows() >= sink
+                {
+                    let local_tail = history.claims.split_off(sink);
+                    history.claims.set_live(false);
+                    local_tail.set_live(true);
+                    let sink_claims = std::mem::replace(&mut history.claims, local_tail);
+                    history.sink_claims = Some(sink_claims);
+                    history.start = sink;
+                }
+                let retained =
+                    domain.history_start(self.snapshot.position, self.snapshot.history_start);
+                if retained > history.start {
+                    let evict_count = retained - history.start;
+                    let current_ranges = history.claims.ranges();
+                    let (evict_ranges, _) = split_ranges(&current_ranges, evict_count);
+                    if let Some(sandwich) = &history.sandwich {
+                        self.snapshot
+                            .store
+                            .evict_sandwich_rows(domain_idx, sandwich.seq_id(), &evict_ranges)
+                            .expect("evicting sandwich KV rows to CPU INT4 store");
+                    }
+                    history.claims.drop_front(evict_count);
+                    history.start = retained;
+                }
+            } else {
+                let retained =
+                    domain.history_start(self.snapshot.position, self.snapshot.history_start);
+                if retained > history.start {
+                    history.claims.drop_front(retained - history.start);
+                    history.start = retained;
+                }
             }
         }
     }
@@ -3170,9 +3365,16 @@ impl StateCheckpoint {
     }
     /// A live sequence sharing every row this checkpoint references.
     pub fn fork(&self) -> SequenceState {
-        let snapshot = self.snapshot.clone();
-        for domain in &snapshot.domains {
+        let mut snapshot = self.snapshot.clone();
+        for domain in &mut snapshot.domains {
             domain.claims.set_live(true);
+            if let Some(handle) = &domain.sandwich {
+                domain.sandwich = Some(
+                    handle
+                        .fork_clone()
+                        .expect("forking sandwich CPU INT4 sequence state"),
+                );
+            }
         }
         let expected_end = snapshot.position;
         SequenceState {
@@ -3204,6 +3406,7 @@ impl StateCheckpoint {
                     history.start <= position.saturating_sub(rows)
                 }
                 HistoryDomainKind::Block { rate } => history.start == 0 && position.is_multiple_of(rate),
+                HistoryDomainKind::Sandwich { .. } => false,
             })
     }
 
@@ -3226,6 +3429,7 @@ impl StateCheckpoint {
                 HistoryDomainKind::Block { rate } => (position - history.start) / rate,
                 HistoryDomainKind::Token
                 | HistoryDomainKind::Window { .. }
+                | HistoryDomainKind::Sandwich { .. }
                 | HistoryDomainKind::Shared { .. } => position - history.start,
             };
             let current = history.claims.rows();

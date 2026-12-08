@@ -73,6 +73,21 @@ const ENTRY_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         &[BackendName::Cuda],
         "single-launch fused decode unit top-k, tail append, and visible-span segment emission for pooled-key attention",
     ),
+    (
+        "attention_decode_sandwich_gpu",
+        &[BackendName::Cuda],
+        "CUDA GPU-side [Sink|Local|Fresh] partial/reduce and prepared_q export for ampome-apu-sandwich hybrid KV attention",
+    ),
+    (
+        "attention_prefill_sandwich_middle",
+        &[BackendName::Cuda],
+        "CUDA Split-Half INT4 middle-history attention during prefill for ampome-apu-sandwich hybrid KV attention",
+    ),
+    (
+        "attention_sandwich_merge",
+        &[BackendName::Cuda],
+        "CUDA natural-log online-softmax merge of GPU and middle states with sink logits and output gate for ampome-apu-sandwich",
+    ),
 ];
 
 /// Expert streaming's entries (routed.seismic's streaming section), on the
