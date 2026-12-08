@@ -1,3 +1,52 @@
+<h1 align="center">Magnitude-APU</h1>
+
+<p align="center"><strong>Magnitude fork with Double-Sandwich INT4 KV-Cache (<code>--kv-codec sandwich-int4</code>)</strong></p>
+
+> [!NOTE]
+> **Magnitude-APU** is a fork of [magnitudedev/magnitude](https://github.com/magnitudedev/magnitude) (Apache 2.0) that integrates **Double-Sandwich INT4 KV-Cache** (`ampome-apu-sandwich`) for long-context MoE inference on VRAM-constrained GPUs (e.g., 6 GB – 8 GB laptops).
+
+## What's New in Magnitude-APU (`--kv-codec sandwich-int4`)
+
+- **Double-Sandwich KV Architecture**: Splits the KV cache into `[GPU BF16 Sink (4) | CPU AVX2 Split-Half INT4 Middle (-7 offset) | GPU BF16 Local (256)]`, keeping steady-state GPU KV memory constant regardless of context length.
+- **Exact Online-Softmax Merge**: Computes GPU `[Sink | Local | Fresh]` and Middle INT4 branches independently and merges their unnormalized outputs with natural-base-`e` `(m, l)` statistics (`attention_sandwich_merge`).
+- **SM80+ Tensor-Core MMA Prefill**: Both GPU and Middle INT4 prefill branches run `BM=64 × KEYS=32` BF16 Tensor-Core MMA (`mma.sync.aligned.m16n8k16`) with bank-conflict-free swizzled shared memory.
+- **AVX2 Parallel Eviction & Auto Slab Reclaim**: Evicted BF16 KV slabs are quantized in parallel across all layers via AVX2 + Rayon, and temporary prefill slabs are automatically shrunk back to the CUDA pool when transitioning to decode so `ExpertBank` keeps maximum MoE VRAM slots.
+- **Zero Regression**: Existing `--kv-codec affine-k8v4` and `--kv-codec dense` paths remain untouched.
+
+### Measured 16K Long-Context Benchmark (`Qwen3-30B-A3B-Instruct-2507-Q4_K_M`)
+
+Tested on **RTX 3060 Laptop (6 GB VRAM) + 16 GB System RAM** (`15,547` input tokens, 16K Passkey `839204`):
+
+| KV Codec | 16K Passkey | Prefill Time | Prefill Throughput | Steady-State `gpu_kv` | VRAM MoE Slots |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Upstream `affine-k8v4` | PASS | `23.79 s` | `653.6 tok/s` | `694.36 MiB` | `21 / 32` |
+| **`sandwich-int4` (APU)** | **PASS** | **`30.37 s`** | **`511.9 tok/s`** | **`144.16 MiB` (-79.2%)** | **`26 / 32`** |
+
+*(Also verified PASS on 32K Passkey `28,047` tokens with `192.16 MiB` `gpu_kv` and `25/32` VRAM MoE slots.)*
+
+### Build & Usage (Windows / CUDA)
+
+```powershell
+# Build release CLI inside inference/
+cd inference
+cargo build --release -p magnitude-engine-cli
+
+# Run with Double-Sandwich INT4 KV-cache
+.\target\release\magnitude-engine.exe `
+  --model path\to\Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf `
+  --device cuda `
+  --context-tokens 16384 `
+  --kv-codec sandwich-int4 `
+  --port 18080
+```
+
+### Current Backend Support
+
+- **Supported**: NVIDIA CUDA (SM80+ recommended) on `x86_64` with AVX2, `head_dim = 128` (e.g., Qwen3 / Qwen3-MoE).
+- **Not Yet Implemented**: AMD / Vulkan, Apple Metal, and non-128 `head_dim` models for `--kv-codec sandwich-int4` (use default `affine-k8v4` or `dense` on those platforms).
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/icon-dark.svg">
@@ -6,7 +55,7 @@
   </picture>
 </p>
 
-<h1 align="center">Magnitude</h1>
+<h1 align="center">Magnitude (Upstream)</h1>
 
 <p align="center"><strong>Run powerful open models on the hardware you already own</strong></p>
 
