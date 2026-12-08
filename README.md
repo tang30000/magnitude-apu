@@ -4,6 +4,8 @@
 
 > [!NOTE]
 > **Magnitude-APU** is a fork of [magnitudedev/magnitude](https://github.com/magnitudedev/magnitude) (Apache 2.0) that integrates **Double-Sandwich INT4 KV-Cache** (`ampome-apu-sandwich`) for long-context MoE inference on VRAM-constrained GPUs (e.g., 6 GB – 8 GB laptops).
+>
+> **Project Positioning**: This project serves as the **CPU-side software alternative (`ampome-apu-sandwich`) prior to the release of Ampome's dedicated hardware Attention Accelerator**, offloading compressed INT4 middle-context KV storage and attention computation to host RAM + CPU AVX2 while keeping hot Sink/Local windows on GPU.
 
 ## What's New in Magnitude-APU (`--kv-codec sandwich-int4`)
 
